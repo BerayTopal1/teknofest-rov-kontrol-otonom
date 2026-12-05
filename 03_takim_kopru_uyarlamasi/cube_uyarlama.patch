@@ -1,0 +1,176 @@
+diff --git a/src/mergen_hardware/mergen_hardware/ardusub_mavlink_driver.py b/src/mergen_hardware/mergen_hardware/ardusub_mavlink_driver.py
+index 89af0ac..f9dfebd 100644
+--- a/src/mergen_hardware/mergen_hardware/ardusub_mavlink_driver.py
++++ b/src/mergen_hardware/mergen_hardware/ardusub_mavlink_driver.py
+@@ -48,6 +48,8 @@ _MAV_FRAME_GLOBAL_INT = 5
+ # SET_POSITION_TARGET_GLOBAL_INT: yalnızca `alt` (derinlik = -z) alanını etkinleştir
+ _MASK_DEPTH_ONLY = 0x0FFB
+ _FORCE_DISARM_MAGIC = 21196.0
++# Bar30'un hangi barometre örneği olarak geldiğine göre MAVLink mesaj kimliği
++_BAR30_MSG_IDS = {"SCALED_PRESSURE": 29, "SCALED_PRESSURE2": 137, "SCALED_PRESSURE3": 143}
+ 
+ 
+ def _clamp(v: float, lo: float = -1.0, hi: float = 1.0) -> float:
+@@ -89,7 +91,14 @@ class ArduSubConfig:
+     heartbeat_timeout_s: float = 5.0
+     water_density_kgm3: float = 1025.0     # Deniz suyu 1025, tatlı su havuzu 997
+     surface_pressure_mbar: float = 1013.25
+-    depth_source: str = "vfr_hud"          # "vfr_hud" (Cube Orange Bar30 derinliği) | "bar30" (yerel SCALED_PRESSURE2)
++    depth_source: str = "vfr_hud"          # "vfr_hud" (Cube Orange Bar30 derinliği) | "bar30" (yerel Bar30 basınç hesabı)
++    # Cube Orange'ın 2 iç barometresi SCALED_PRESSURE ve SCALED_PRESSURE2'dir; harici Bar30
++    # (I2C) 3. barometre olduğu için SCALED_PRESSURE3 olarak gelir.
++    bar30_message: str = "SCALED_PRESSURE3"
++    # Açılışta yüzey basıncı oto-kalibrasyonu için kabul edilen aralık (mbar).
++    # Rakımlı havuzlarda yüzey basıncı 1013 mbar'ın epey altında olabilir (ör. ~917 mbar).
++    surface_min_mbar: float = 700.0
++    surface_max_mbar: float = 1100.0
+     source_system: int = 255
+     source_component: int = 191            # MAV_COMP_ID_ONBOARD_COMPUTER
+     max_depth_m: float = 15.0
+@@ -188,10 +197,11 @@ class ArduSubMavlinkDriver(VehicleDriver):
+ 
+     def _request_telemetry_streams(self) -> None:
+         # Yalnızca gereken MAVLink 2 mesajlarını ideal hızlarda iste (TELEM2 bant genişliği temiz kalır)
++        bar30_msg_id = _BAR30_MSG_IDS.get(self.cfg.bar30_message, 143)
+         intervals_us = (
+             (30, 20_000),   # ATTITUDE: 50 Hz
+             (74, 50_000),   # VFR_HUD: 20 Hz
+-            (137, 50_000),  # SCALED_PRESSURE2 (Bar30): 20 Hz
++            (bar30_msg_id, 50_000),  # SCALED_PRESSURE3 (Bar30, varsayılan): 20 Hz
+             (36, 100_000),  # SERVO_OUTPUT_RAW (8 motor PWM): 10 Hz
+             (24, 200_000),  # GPS_RAW_INT (yüzey GPS): 5 Hz
+             (1, 500_000),   # SYS_STATUS (batarya): 2 Hz
+@@ -370,11 +380,16 @@ class ArduSubMavlinkDriver(VehicleDriver):
+                 self._tlm.roll_deg = math.degrees(float(getattr(msg, "roll", 0.0)))
+                 self._tlm.pitch_deg = math.degrees(float(getattr(msg, "pitch", 0.0)))
+                 self._tlm.yaw_deg = math.degrees(float(getattr(msg, "yaw", 0.0))) % 360.0
+-            elif mtype == "SCALED_PRESSURE2":
++            elif mtype == self.cfg.bar30_message:
+                 press = float(getattr(msg, "press_abs", 0.0))
+                 if press > 500.0:
+                     self._last_bar30_mbar = press
+-                    if not self._surface_calibrated and 950.0 <= press <= 1080.0:
++                    # Yüzey sıfırı yalnızca araç DISARM iken alınır (suya dalmışken yanlış sıfır olmasın)
++                    if (
++                        not self._surface_calibrated
++                        and not self._tlm.armed
++                        and self.cfg.surface_min_mbar <= press <= self.cfg.surface_max_mbar
++                    ):
+                         self._surface_mbar = press
+                         self._surface_calibrated = True
+                     self._has_bar30 = True
+diff --git a/src/mergen_hardware/test/test_ardusub_mavlink_driver.py b/src/mergen_hardware/test/test_ardusub_mavlink_driver.py
+index 87b949b..7219228 100644
+--- a/src/mergen_hardware/test/test_ardusub_mavlink_driver.py
++++ b/src/mergen_hardware/test/test_ardusub_mavlink_driver.py
+@@ -3,6 +3,7 @@ import unittest
+ 
+ from mergen_hardware.ardusub_mavlink_driver import (
+     ARDUSUB_MODE_ALT_HOLD,
++    ARDUSUB_MODE_MANUAL,
+     ArduSubConfig,
+     ArduSubMavlinkDriver,
+     bar30_pressure_to_depth_m,
+@@ -91,8 +92,8 @@ class TestArduSubMavlinkDriver(unittest.TestCase):
+             [
+                 _FakeMsg("HEARTBEAT", base_mode=128, custom_mode=ARDUSUB_MODE_ALT_HOLD),
+                 _FakeMsg("ATTITUDE", roll=math.radians(3.0), pitch=math.radians(-2.0), yaw=math.radians(90.0)),
+-                _FakeMsg("SCALED_PRESSURE2", press_abs=1013.25),  # yüzey oto-kalibrasyon
+-                _FakeMsg("SCALED_PRESSURE2", press_abs=1214.29),  # ~2.0 m derinlik
++                _FakeMsg("SCALED_PRESSURE3", press_abs=1013.25),  # yüzey oto-kalibrasyon
++                _FakeMsg("SCALED_PRESSURE3", press_abs=1214.29),  # ~2.0 m derinlik
+                 _FakeMsg("SYS_STATUS", voltage_battery=15800),
+                 _FakeMsg("GPS_RAW_INT", fix_type=3, lat=407201000, lon=298202000, alt=1500),
+                 _FakeMsg(
+@@ -175,28 +176,86 @@ class TestArduSubMavlinkDriver(unittest.TestCase):
+         drv.connect()
+         conn.rx_queue.extend(
+             [
+-                _FakeMsg("SCALED_PRESSURE2", press_abs=1013.25),
+-                _FakeMsg("SCALED_PRESSURE2", press_abs=1214.29),  # yerel hesap ~2.0 m
++                _FakeMsg("SCALED_PRESSURE3", press_abs=1013.25),
++                _FakeMsg("SCALED_PRESSURE3", press_abs=1214.29),  # yerel hesap ~2.0 m
+                 _FakeMsg("VFR_HUD", alt=-1.35, heading=45.0),     # Cube Orange kalibreli Bar30 derinliği 1.35 m
+             ]
+         )
+         drv._poll_rx()
+         self.assertAlmostEqual(drv.read_telemetry().depth_m, 1.35, delta=0.01)
+ 
+-        # 'bar30' modunda ise yerel SCALED_PRESSURE2 hesabı öncelikli olmalı
++        # 'bar30' modunda ise yerel Bar30 (SCALED_PRESSURE3) hesabı öncelikli olmalı
+         conn2 = _FakeConn()
+         drv2 = ArduSubMavlinkDriver(ArduSubConfig(depth_source="bar30"), mav_factory=lambda *_: conn2)
+         drv2.connect()
+         conn2.rx_queue.extend(
+             [
+-                _FakeMsg("SCALED_PRESSURE2", press_abs=1013.25),
+-                _FakeMsg("SCALED_PRESSURE2", press_abs=1214.29),
++                _FakeMsg("SCALED_PRESSURE3", press_abs=1013.25),
++                _FakeMsg("SCALED_PRESSURE3", press_abs=1214.29),
+                 _FakeMsg("VFR_HUD", alt=-1.35, heading=45.0),
+             ]
+         )
+         drv2._poll_rx()
+         self.assertAlmostEqual(drv2.read_telemetry().depth_m, 2.0, delta=0.05)
+ 
++    def test_bar30_is_scaled_pressure3_on_cube_orange(self):
++        """Cube Orange'da Bar30 3. barometredir: SCALED_PRESSURE3 istenmeli ve okunmalı,
++        SCALED_PRESSURE2 (kartın kendi iç barometresi) derinlik için kullanılmamalı."""
++        conn = _FakeConn()
++        drv = ArduSubMavlinkDriver(
++            ArduSubConfig(depth_source="bar30", water_density_kgm3=997.0),
++            mav_factory=lambda *_: conn,
++        )
++        drv.connect()
++        requested = [int(c[1]) for c in conn.mav.commands if c[0] == 511]
++        self.assertIn(143, requested)       # SCALED_PRESSURE3
++        self.assertNotIn(137, requested)    # SCALED_PRESSURE2 değil
++
++        conn.rx_queue.extend(
++            [
++                _FakeMsg("HEARTBEAT", base_mode=0, custom_mode=ARDUSUB_MODE_MANUAL),
++                _FakeMsg("SCALED_PRESSURE2", press_abs=950.0),   # iç barometre: yok sayılmalı
++                _FakeMsg("SCALED_PRESSURE3", press_abs=917.6),   # rakımlı havuz yüzeyi
++                _FakeMsg("SCALED_PRESSURE3", press_abs=927.38),  # ~10 cm tatlı su
++            ]
++        )
++        drv._poll_rx()
++        self.assertAlmostEqual(drv._surface_mbar, 917.6, delta=0.01)
++        self.assertAlmostEqual(drv.read_telemetry().depth_m, 0.10, delta=0.005)
++
++    def test_surface_calibration_skipped_while_armed(self):
++        """Araç ARM iken (ör. suyun altında yeniden başlarsa) yüzey sıfırı alınmamalı."""
++        conn = _FakeConn()
++        drv = ArduSubMavlinkDriver(ArduSubConfig(depth_source="bar30"), mav_factory=lambda *_: conn)
++        drv.connect()
++        conn.rx_queue.extend(
++            [
++                _FakeMsg("HEARTBEAT", base_mode=128, custom_mode=ARDUSUB_MODE_MANUAL),
++                _FakeMsg("SCALED_PRESSURE3", press_abs=1000.0),
++            ]
++        )
++        drv._poll_rx()
++        self.assertFalse(drv._surface_calibrated)
++
++    def test_bar30_message_is_configurable(self):
++        """Farklı bir kartta Bar30 2. barometre ise ayarla SCALED_PRESSURE2 seçilebilmeli."""
++        conn = _FakeConn()
++        drv = ArduSubMavlinkDriver(
++            ArduSubConfig(depth_source="bar30", bar30_message="SCALED_PRESSURE2"),
++            mav_factory=lambda *_: conn,
++        )
++        drv.connect()
++        requested = [int(c[1]) for c in conn.mav.commands if c[0] == 511]
++        self.assertIn(137, requested)
++        conn.rx_queue.extend(
++            [
++                _FakeMsg("SCALED_PRESSURE2", press_abs=1013.25),
++                _FakeMsg("SCALED_PRESSURE2", press_abs=1214.29),
++            ]
++        )
++        drv._poll_rx()
++        self.assertAlmostEqual(drv.read_telemetry().depth_m, 2.0, delta=0.05)
++
+     def test_hil_bridge_safe_scaling_and_watchdog(self):
+         import importlib.util
+         from pathlib import Path
