@@ -20,7 +20,7 @@ Bar30 derinlik filtresi ve takımın Jetson–Cube köprüsünün bizim karta uy
 | `02_bar30_lua_filtresi/` | Cube'un SD kartında çalışan Bar30 filtresi (medyan + EMA, Bar30 yoksa susar) ve PC test programı | Gerçek Cube'da çalışıyor |
 | `03_takim_kopru_uyarlamasi/` | Takımın `ardusub_mavlink_driver.py` sürücüsünün bizim Cube'a uyarlanmış hâli, testleri ve patch dosyası | Takım testleri 13/13; okuma tarafı gerçek Cube'da test edildi |
 | `04_kopru_masa_testi/` | Uyarlanmış sürücüyü gerçek Cube'da sadece okuyarak deneyen program | Gerçek Cube'da geçti (5 Aralık) |
-| `05_mod_degistirme_testi/` | Disarm iken MANUAL → STABILIZE → ALT_HOLD → MANUAL mod testi (arm yok, motor komutu yok) | Henüz gerçek Cube'da çalıştırılmadı |
+| `05_mod_degistirme_testi/` | Disarm iken MANUAL → STABILIZE → ALT_HOLD → MANUAL mod testi (arm yok, motor komutu yok) | Gerçek Cube'da geçti (5 Aralık): 3 mod da kabul edildi ve doğrulandı |
 | `raporlar/` | İlerleme raporu (PDF) | |
 
 ## Takım kodu hakkında
