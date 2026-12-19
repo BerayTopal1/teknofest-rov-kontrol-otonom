@@ -21,7 +21,7 @@ Bar30 derinlik filtresi ve takımın Jetson–Cube köprüsünün bizim karta uy
 | `03_takim_kopru_uyarlamasi/` | Takımın `ardusub_mavlink_driver.py` sürücüsünün bizim Cube'a uyarlanmış hâli, testleri ve patch dosyası | Takım testleri 13/13; okuma tarafı gerçek Cube'da test edildi |
 | `04_kopru_masa_testi/` | Uyarlanmış sürücüyü gerçek Cube'da sadece okuyarak deneyen program | Gerçek Cube'da geçti (5 Aralık) |
 | `05_mod_degistirme_testi/` | Disarm iken MANUAL → STABILIZE → ALT_HOLD → MANUAL mod testi (arm yok, motor komutu yok) | Gerçek Cube'da geçti (5 Aralık): 3 mod da kabul edildi ve doğrulandı |
-| `06_2027_uyum/` | Takım kodunun 2027 şartnamesine uyum yaması: maç modu (simülasyon verisi yasak), kamera/sonar sahte veri kapatma, kumanda devralma kilidi, 2027 keşif görevi durum makinesi | Takım testleri 55/55 (Cube yamasıyla 58/58); ROS'ta henüz çalıştırılmadı |
+| `06_2027_uyum/` | Takım kodunun 2027 şartnamesine uyum yaması: maç modu (simülasyon verisi yasak), kamera/sonar sahte veri kapatma, kumanda devralma kilidi, 2027 keşif görevi durum makinesi | 2 yama: takım testleri 59/59 (Cube yamasıyla 62/62); 2027 Komuta Kontrol ekranı (:8091) ve görev yöneticisi bağlantısı; ROS'ta henüz çalıştırılmadı |
 | `raporlar/` | İlerleme raporu (PDF) | |
 
 ## Takım kodu hakkında

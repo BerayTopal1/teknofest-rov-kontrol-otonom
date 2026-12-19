@@ -1,0 +1,2038 @@
+diff --git a/src/mergen_bringup/launch/vehicle.launch.py b/src/mergen_bringup/launch/vehicle.launch.py
+index 62e6a5e..56c9b02 100644
+--- a/src/mergen_bringup/launch/vehicle.launch.py
++++ b/src/mergen_bringup/launch/vehicle.launch.py
+@@ -19,6 +19,13 @@ Kullanım örnekleri (Jetson Orin Nano üzerinde):
+   # Görev 2.2 (Pingerli Geçit + Yeşil Dairesel Halka):
+   ros2 launch mergen_bringup vehicle.launch.py mission_profile:=yildizlar_g2_2 pinger_connection:=serial
+ 
++  # TEKNOFEST 2027 İleri Kategori keşif görevi (Komuta Kontrol ekranı :8091, YOLO tespiti açık):
++  ros2 launch mergen_bringup vehicle.launch.py mission_profile:=kesif_2027
++
++  # MAÇ MODU (TEKNOFEST 2027): sahte/simülasyon veri kaynağı varsa başlatma reddedilir,
++  # kamera ve sonar sahte veriye düşmez, kumandaya geçen araç otonoma dönmez:
++  ros2 launch mergen_bringup vehicle.launch.py mission_profile:=yildizlar_g1 match_mode:=true
++
+   # Masaüstü kuru test (Cube Orange bağlı değilken fake_rov ile):
+   ros2 launch mergen_bringup vehicle.launch.py driver:=fake_rov camera_source:=fake mission_profile:=red_black_track
+ """
+@@ -31,6 +38,7 @@ from launch import LaunchDescription
+ from launch.actions import DeclareLaunchArgument, OpaqueFunction
+ from launch.substitutions import LaunchConfiguration
+ from launch_ros.actions import Node
++from mergen_hardware.veri_kaynagi import mac_modu_hatalari
+ 
+ 
+ def _detect_ws_dir(pkg_share: str, requested: str) -> str:
+@@ -78,6 +86,21 @@ def _launch_setup(context, *args, **kwargs):
+     yolo_model = _resolve_yolo_model(ws_dir, LaunchConfiguration("yolo_model").perform(context))
+     enable_joy = LaunchConfiguration("enable_joy").perform(context).lower() == "true"
+     enable_foxglove = LaunchConfiguration("enable_foxglove").perform(context).lower() == "true"
++    match_mode = LaunchConfiguration("match_mode").perform(context).lower() == "true"
++
++    if match_mode:
++        hatalar = mac_modu_hatalari(
++            driver,
++            camera_source,
++            sonar_connection,
++            pinger_connection if mission_profile in ("yildizlar_g2", "yildizlar_g2_2") else None,
++        )
++        if hatalar:
++            raise RuntimeError(
++                "MAÇ MODU başlatılamadı (2027 şartname 7.3.2.3, simüle veri yasak):\n  - "
++                + "\n  - ".join(hatalar)
++            )
++    allow_fake = not match_mode
+ 
+     photo_dir = os.path.join(ws_dir, "gorev1_fotograflar")
+     output_dir = os.path.join(ws_dir, "gorev2_sonuclar")
+@@ -115,7 +138,7 @@ def _launch_setup(context, *args, **kwargs):
+             package="mergen_control",
+             executable="cmd_arbiter_node",
+             name="cmd_arbiter_node",
+-            parameters=[params_file],
++            parameters=[params_file, {"latch_manual_takeover": match_mode}],
+             output="screen",
+         ),
+         Node(
+@@ -136,6 +159,7 @@ def _launch_setup(context, *args, **kwargs):
+                     "source": camera_source,
+                     "topic_prefix": cam_prefix,
+                     "frame_id": cam_frame,
++                    "allow_fake_fallback": allow_fake,
+                 },
+             ],
+             output="screen",
+@@ -149,7 +173,7 @@ def _launch_setup(context, *args, **kwargs):
+                 {
+                     # Görev 1'de araç Hakem UI'dan BAŞLAT komutu gelene kadar idle bekler;
+                     # red_black_track / yildizlar_g2 / yildizlar_g2_2 ise ARM edilene kadar bekler.
+-                    "initial_mission": "idle" if mission_profile == "yildizlar_g1" else mission_profile,
++                    "initial_mission": "idle" if mission_profile in ("yildizlar_g1", "kesif_2027") else mission_profile,
+                     "photo_dir": photo_dir,
+                 },
+             ],
+@@ -173,13 +197,16 @@ def _launch_setup(context, *args, **kwargs):
+         )
+ 
+     # Görev 1: Ping360 halat tarayıcı + Hakem Web Arayüzü (:8090)
+-    if mission_profile in ("yildizlar_g1", "open_water_buoy"):
++    if mission_profile in ("yildizlar_g1", "open_water_buoy", "kesif_2027"):
+         nodes.append(
+             Node(
+                 package="mergen_sensors",
+                 executable="ping360_node",
+                 name="ping360_node",
+-                parameters=[params_file, {"connection": sonar_connection}],
++                parameters=[
++                    params_file,
++                    {"connection": sonar_connection, "allow_fake_fallback": allow_fake},
++                ],
+                 output="screen",
+             )
+         )
+@@ -194,6 +221,18 @@ def _launch_setup(context, *args, **kwargs):
+             )
+         )
+ 
++    # 2027 Keşif: Komuta Kontrol ekranı (:8091)
++    if mission_profile == "kesif_2027":
++        nodes.append(
++            Node(
++                package="mergen_mission",
++                executable="kesif2027_ui_node",
++                name="kesif2027_ui_node",
++                parameters=[{"port": 8091, "photo_dir": photo_dir, "camera_topic": f"{cam_prefix}/image_raw/compressed"}],
++                output="screen",
++            )
++        )
++
+     # Görev 2.1 & 2.2: Ön kamera geçit/prizma/halka algılayıcı + 45 kHz pinger okuyucu
+     if mission_profile in ("yildizlar_g2", "yildizlar_g2_2"):
+         variant = "2.2" if mission_profile == "yildizlar_g2_2" else "2.1"
+@@ -241,7 +280,8 @@ def _launch_setup(context, *args, **kwargs):
+                 output="screen",
+             )
+         )
+-    if enable_yolo:
++    # 2027 keşif görevinde obje tespiti zorunlu (şartname 7.3.1): YOLO her zaman açılır
++    if enable_yolo or mission_profile == "kesif_2027":
+         nodes.append(
+             Node(
+                 package="mergen_perception",
+@@ -292,7 +332,7 @@ def generate_launch_description():
+             DeclareLaunchArgument(
+                 "mission_profile",
+                 default_value="red_black_track",
+-                description="red_black_track | lane_patrol | yildizlar_g1 | yildizlar_g2 | yildizlar_g2_2 | idle",
++                description="red_black_track | lane_patrol | yildizlar_g1 | yildizlar_g2 | yildizlar_g2_2 | kesif_2027 | idle",
+             ),
+             DeclareLaunchArgument("camera_source", default_value="/dev/video0"),
+             DeclareLaunchArgument("sonar_connection", default_value="udp"),
+@@ -309,6 +349,11 @@ def generate_launch_description():
+             ),
+             DeclareLaunchArgument("enable_joy", default_value="false"),
+             DeclareLaunchArgument("enable_foxglove", default_value="true"),
++            DeclareLaunchArgument(
++                "match_mode",
++                default_value="false",
++                description="true: TEKNOFEST maç modu (sahte veri kaynağı yasak, kumanda devralma kilidi açık)",
++            ),
+             OpaqueFunction(function=_launch_setup),
+         ]
+     )
+diff --git a/src/mergen_control/mergen_control/arbiter.py b/src/mergen_control/mergen_control/arbiter.py
+index e5fed05..cd60e97 100644
+--- a/src/mergen_control/mergen_control/arbiter.py
++++ b/src/mergen_control/mergen_control/arbiter.py
+@@ -6,6 +6,10 @@ Güvenlik kuralı:
+      taze manuel akış) ise otonom komutlar otomatik bastırılır — pilot stick'e
+      dokunduğu anda kontrol doğrudan pilota geçer.
+   3. Hiçbir kaynaktan taze komut gelmiyorsa çıkış 0'a düşer (watchdog).
++  4. (İsteğe bağlı, `latch_manual_takeover=True`) Otonom çalışırken pilot kumandayı
++     devralırsa araç bir daha otonoma DÖNMEZ; `reset_takeover()` çağrılana kadar
++     otonom komutlar yok sayılır. TEKNOFEST 2027: Temel 6.3.1 "kumandaya alınan araç
++     tekrar otonoma geçemez", İleri 7.3.2.3 "otonomda manuel komut -> görev sonlanır".
+ """
+ 
+ from __future__ import annotations
+@@ -35,10 +39,13 @@ class CommandArbiter:
+         manual_timeout_s: float = 0.5,
+         manual_override_hold_s: float = 1.0,
+         autonomy_timeout_s: float = 0.5,
++        latch_manual_takeover: bool = False,
+     ):
+         self.manual_timeout_s = manual_timeout_s
+         self.manual_override_hold_s = manual_override_hold_s
+         self.autonomy_timeout_s = autonomy_timeout_s
++        self.latch_manual_takeover = bool(latch_manual_takeover)
++        self.takeover_latched = False
+ 
+         self.estop_active = False
+         self._manual_cmd = Twist4()
+@@ -60,16 +67,28 @@ class CommandArbiter:
+         self._autonomy_cmd = cmd
+         self._autonomy_ts = now_s
+ 
++    def reset_takeover(self) -> None:
++        """Yeni görev başlarken devralma kilidini sıfırlar."""
++        self.takeover_latched = False
++
+     def select(self, now_s: float) -> tuple[Twist4, str]:
+         if self.estop_active:
+             return Twist4(), "estop"
+ 
+         manual_fresh = (now_s - self._manual_ts) <= self.manual_timeout_s
+         manual_override = (now_s - self._manual_nonzero_ts) <= self.manual_override_hold_s
++        autonomy_fresh = (now_s - self._autonomy_ts) <= self.autonomy_timeout_s
+         if manual_fresh and manual_override:
++            if self.latch_manual_takeover and autonomy_fresh:
++                self.takeover_latched = True
+             return self._manual_cmd, "manual"
+ 
+-        autonomy_fresh = (now_s - self._autonomy_ts) <= self.autonomy_timeout_s
++        if self.takeover_latched:
++            # Kumanda devralındı: otonom komutlar artık yok sayılır
++            if manual_fresh:
++                return self._manual_cmd, "manual"
++            return Twist4(), "idle"
++
+         if autonomy_fresh:
+             # Pilot dikeyde (heave) müdahale ediyorsa otonomun yatayına izin verip
+             # dikeyi pilota bırakmak yerine manual_override zaten tüm kontrolü alır.
+diff --git a/src/mergen_control/mergen_control/cmd_arbiter_node.py b/src/mergen_control/mergen_control/cmd_arbiter_node.py
+index d6356e6..06a2990 100644
+--- a/src/mergen_control/mergen_control/cmd_arbiter_node.py
++++ b/src/mergen_control/mergen_control/cmd_arbiter_node.py
+@@ -6,7 +6,7 @@ import rclpy
+ from geometry_msgs.msg import Twist
+ from rclpy.node import Node
+ from std_msgs.msg import String
+-from std_srvs.srv import SetBool
++from std_srvs.srv import SetBool, Trigger
+ 
+ from .arbiter import CommandArbiter, Twist4
+ 
+@@ -19,11 +19,14 @@ class CmdArbiterNode(Node):
+         self.declare_parameter("manual_timeout_s", 0.5)
+         self.declare_parameter("manual_override_hold_s", 1.0)
+         self.declare_parameter("autonomy_timeout_s", 0.5)
++        # Maç modunda True: otonomdan kumandaya geçen araç tekrar otonoma dönmez (2027)
++        self.declare_parameter("latch_manual_takeover", False)
+ 
+         self._arbiter = CommandArbiter(
+             manual_timeout_s=self.get_parameter("manual_timeout_s").value,
+             manual_override_hold_s=self.get_parameter("manual_override_hold_s").value,
+             autonomy_timeout_s=self.get_parameter("autonomy_timeout_s").value,
++            latch_manual_takeover=bool(self.get_parameter("latch_manual_takeover").value),
+         )
+ 
+         self._pub_cmd = self.create_publisher(Twist, "/auv/cmd_vel", 10)
+@@ -32,6 +35,7 @@ class CmdArbiterNode(Node):
+         self.create_subscription(Twist, "/cmd_vel/manual", self._on_manual, 10)
+         self.create_subscription(Twist, "/cmd_vel/autonomy", self._on_autonomy, 10)
+         self.create_service(SetBool, "/arbiter/set_estop", self._srv_estop)
++        self.create_service(Trigger, "/arbiter/reset_takeover", self._srv_reset_takeover)
+ 
+         hz = max(1.0, float(self.get_parameter("publish_hz").value))
+         self.create_timer(1.0 / hz, self._on_timer)
+@@ -61,6 +65,12 @@ class CmdArbiterNode(Node):
+         res.message = "E-STOP AÇIK" if req.data else "E-STOP KAPALI"
+         return res
+ 
++    def _srv_reset_takeover(self, _req: Trigger.Request, res: Trigger.Response):
++        self._arbiter.reset_takeover()
++        res.success = True
++        res.message = "Kumanda devralma kilidi sıfırlandı"
++        return res
++
+     def _on_timer(self) -> None:
+         cmd, src = self._arbiter.select(self._now_s())
+         out = Twist()
+@@ -71,7 +81,7 @@ class CmdArbiterNode(Node):
+         self._pub_cmd.publish(out)
+ 
+         s = String()
+-        s.data = src
++        s.data = "manual_latched" if (self._arbiter.takeover_latched and src != "estop") else src
+         self._pub_src.publish(s)
+ 
+ 
+diff --git a/src/mergen_control/test/test_arbiter_takeover_2027.py b/src/mergen_control/test/test_arbiter_takeover_2027.py
+new file mode 100644
+index 0000000..05aa410
+--- /dev/null
++++ b/src/mergen_control/test/test_arbiter_takeover_2027.py
+@@ -0,0 +1,50 @@
++import unittest
++
++from mergen_control.arbiter import CommandArbiter, Twist4
++
++
++class TestArbiterTakeover2027(unittest.TestCase):
++    def test_takeover_latch_blocks_autonomy_until_reset(self):
++        arb = CommandArbiter(latch_manual_takeover=True)
++        arb.update_autonomy(Twist4(surge=0.4), now_s=1.0)
++        self.assertEqual(arb.select(1.05)[1], "autonomy")
++
++        # Otonom çalışırken pilot devralır
++        arb.update_manual(Twist4(surge=-0.5), now_s=1.1)
++        self.assertEqual(arb.select(1.15)[1], "manual")
++        self.assertTrue(arb.takeover_latched)
++
++        # Pilot bırakır, otonom komut gelmeye devam eder: otonoma DÖNMEMELİ
++        arb.update_autonomy(Twist4(surge=0.4), now_s=5.0)
++        cmd, src = arb.select(5.05)
++        self.assertEqual(src, "idle")
++        self.assertEqual(cmd, Twist4())
++
++        # Sıfır stick akışı taze ise manuel kalır (otonom değil)
++        arb.update_manual(Twist4(), now_s=6.0)
++        arb.update_autonomy(Twist4(surge=0.4), now_s=6.0)
++        self.assertEqual(arb.select(6.05)[1], "manual")
++
++        # Yeni görev: kilit sıfırlanınca otonom geri gelir
++        arb.reset_takeover()
++        arb.update_autonomy(Twist4(surge=0.3), now_s=8.0)
++        self.assertEqual(arb.select(8.05)[1], "autonomy")
++
++    def test_manual_without_autonomy_does_not_latch(self):
++        arb = CommandArbiter(latch_manual_takeover=True)
++        arb.update_manual(Twist4(surge=0.5), now_s=1.0)
++        self.assertEqual(arb.select(1.05)[1], "manual")
++        self.assertFalse(arb.takeover_latched)
++
++    def test_default_behaviour_unchanged(self):
++        arb = CommandArbiter()
++        arb.update_autonomy(Twist4(surge=0.4), now_s=1.0)
++        arb.update_manual(Twist4(surge=-0.5), now_s=1.1)
++        self.assertEqual(arb.select(1.15)[1], "manual")
++        arb.update_autonomy(Twist4(surge=0.4), now_s=5.0)
++        self.assertEqual(arb.select(5.05)[1], "autonomy")
++        self.assertFalse(arb.takeover_latched)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/mergen_hardware/mergen_hardware/veri_kaynagi.py b/src/mergen_hardware/mergen_hardware/veri_kaynagi.py
+new file mode 100644
+index 0000000..23d106a
+--- /dev/null
++++ b/src/mergen_hardware/mergen_hardware/veri_kaynagi.py
+@@ -0,0 +1,57 @@
++"""Gerçek araç / simülasyon veri kaynağı ayrımı (TEKNOFEST 2027 İleri Kategori).
++
++Şartname 7.3.1 ve 7.3.2.3: Komuta Kontrol ekranında simüle edilmiş veri kullanıldığı
++tespit edilirse maç puanı 0 sayılır; hakemler bütün kaynak kodu inceleyebilir.
++
++Bu modül iki işi yapar:
++  1. `veri_kaynagi_etiketi()`: VehicleState.driver_name alanından ekranda gösterilecek
++     "GERÇEK ARAÇ" / "SİMÜLASYON" etiketini üretir.
++  2. `mac_modu_hatalari()`: Maç modunda (match_mode:=true) sahte/simülasyon veri üretebilecek
++     her ayarı listeler. Liste boş değilse vehicle.launch.py başlatmayı reddeder.
++"""
++
++from __future__ import annotations
++
++# Simülasyon veya sentetik veri üreten sürücü adları (VehicleState.driver_name)
++SIMULASYON_SURUCULERI = frozenset({"fake_rov", "gazebo_fortress"})
++# Gerçek donanım sürücüleri
++GERCEK_SURUCULER = frozenset({"ardusub_mavlink"})
++
++ETIKET_GERCEK = "GERÇEK ARAÇ"
++ETIKET_SIMULASYON = "SİMÜLASYON"
++ETIKET_BILINMIYOR = "BİLİNMİYOR"
++
++
++def veri_kaynagi_etiketi(driver_name: str | None) -> str:
++    """Sürücü adından ekran etiketini döndürür. Bilinmeyen ad asla 'gerçek' sayılmaz."""
++    ad = (driver_name or "").strip().lower()
++    if ad in GERCEK_SURUCULER:
++        return ETIKET_GERCEK
++    if ad in SIMULASYON_SURUCULERI:
++        return ETIKET_SIMULASYON
++    return ETIKET_BILINMIYOR
++
++
++def gercek_arac_mi(driver_name: str | None) -> bool:
++    return veri_kaynagi_etiketi(driver_name) == ETIKET_GERCEK
++
++
++def mac_modu_hatalari(
++    driver: str,
++    camera_source: str,
++    sonar_connection: str,
++    pinger_connection: str | None = None,
++) -> list[str]:
++    """Maç modunda izin verilmeyen (sahte veri üretebilecek) ayarları döndürür."""
++    hatalar: list[str] = []
++    if driver.strip().lower() not in GERCEK_SURUCULER:
++        hatalar.append(
++            f"driver={driver!r}: maç modunda sadece gerçek sürücü (ardusub_mavlink) kullanılabilir."
++        )
++    if camera_source.strip().lower() == "fake":
++        hatalar.append("camera_source='fake': maç modunda sentetik kamera görüntüsü yasak.")
++    if sonar_connection.strip().lower() == "fake":
++        hatalar.append("sonar_connection='fake': maç modunda sahte sonar hedefleri yasak.")
++    if pinger_connection is not None and pinger_connection.strip().lower() == "fake":
++        hatalar.append("pinger_connection='fake': maç modunda sahte pinger yasak.")
++    return hatalar
+diff --git a/src/mergen_hardware/test/test_veri_kaynagi.py b/src/mergen_hardware/test/test_veri_kaynagi.py
+new file mode 100644
+index 0000000..c069ac8
+--- /dev/null
++++ b/src/mergen_hardware/test/test_veri_kaynagi.py
+@@ -0,0 +1,32 @@
++import unittest
++
++from mergen_hardware.veri_kaynagi import (
++    ETIKET_BILINMIYOR,
++    ETIKET_GERCEK,
++    ETIKET_SIMULASYON,
++    gercek_arac_mi,
++    mac_modu_hatalari,
++    veri_kaynagi_etiketi,
++)
++
++
++class TestVeriKaynagi(unittest.TestCase):
++    def test_etiketler(self):
++        self.assertEqual(veri_kaynagi_etiketi("ardusub_mavlink"), ETIKET_GERCEK)
++        self.assertEqual(veri_kaynagi_etiketi("fake_rov"), ETIKET_SIMULASYON)
++        self.assertEqual(veri_kaynagi_etiketi("gazebo_fortress"), ETIKET_SIMULASYON)
++        # Bilinmeyen veya boş ad asla "gerçek" sayılmaz
++        self.assertEqual(veri_kaynagi_etiketi(""), ETIKET_BILINMIYOR)
++        self.assertEqual(veri_kaynagi_etiketi(None), ETIKET_BILINMIYOR)
++        self.assertFalse(gercek_arac_mi("mavros"))
++
++    def test_mac_modu_temiz_ayarlar(self):
++        self.assertEqual(mac_modu_hatalari("ardusub_mavlink", "/dev/video0", "udp", "serial"), [])
++
++    def test_mac_modu_sahte_kaynaklari_yakalar(self):
++        hatalar = mac_modu_hatalari("fake_rov", "fake", "fake", "fake")
++        self.assertEqual(len(hatalar), 4)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/mergen_mission/mergen_mission/kesif2027_arayuz.py b/src/mergen_mission/mergen_mission/kesif2027_arayuz.py
+new file mode 100644
+index 0000000..6391051
+--- /dev/null
++++ b/src/mergen_mission/mergen_mission/kesif2027_arayuz.py
+@@ -0,0 +1,122 @@
++"""2027 Komuta Kontrol ekranı ile görev yöneticisi arasındaki saf Python yardımcılar.
++
++ROS gerektirmez; `test_kesif2027_arayuz.py` ile test edilir.
++"""
++
++from __future__ import annotations
++
++from dataclasses import asdict
++
++from .kesif2027_fsm import Kesif2027MissionFSM
++
++KARE_ADLARI = ("Kare 1", "Kare 2")
++
++
++def _koordinat(d: dict, ne: str) -> tuple[float, float]:
++    try:
++        lat = float(d["lat"])
++        lon = float(d["lon"])
++    except (KeyError, TypeError, ValueError) as exc:
++        raise ValueError(f"{ne}: enlem/boylam okunamadı") from exc
++    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
++        raise ValueError(f"{ne}: koordinat aralık dışında ({lat}, {lon})")
++    if lat == 0.0 and lon == 0.0:
++        raise ValueError(f"{ne}: koordinat girilmemiş (0, 0)")
++    return lat, lon
++
++
++def plani_coz(payload: dict) -> tuple[list[tuple[str, float, float]], tuple[float, float]]:
++    """Ekrandan gelen planı çözer.
++
++    payload = {"rota": [{"ad": "Kare 1", "lat": .., "lon": ..}, {"ad": "Kare 2", ...}],
++               "varis": {"lat": .., "lon": ..}}
++    "rota" ziyaret sırasıdır (takım karar verir); iki kare de tam bir kez bulunmalıdır.
++    Varış noktasını hakem işler (şartname 7.2.1).
++    """
++    rota = payload.get("rota")
++    if not isinstance(rota, list) or len(rota) != 2:
++        raise ValueError("Rota tam olarak 2 kare içermeli (Kare 1 ve Kare 2).")
++    kareler: list[tuple[str, float, float]] = []
++    for item in rota:
++        ad = str(item.get("ad", "")).strip()
++        if ad not in KARE_ADLARI:
++            raise ValueError(f"Bilinmeyen kare adı: {ad!r} (Kare 1 / Kare 2 olmalı)")
++        kareler.append((ad, *_koordinat(item, ad)))
++    if sorted(k[0] for k in kareler) != list(KARE_ADLARI):
++        raise ValueError("Kare 1 ve Kare 2 birer kez bulunmalı.")
++    varis_d = payload.get("varis")
++    if not isinstance(varis_d, dict):
++        raise ValueError("Varış noktası girilmemiş (hakem işler).")
++    varis = _koordinat(varis_d, "Varış")
++    return kareler, varis
++
++
++def en_iyi_tespit(hedefler: list[tuple[str, float, list[float]]]) -> tuple[str, float, list[float]] | None:
++    """[(sinif, guven, bbox), ...] içinden en yüksek güvenliyi seçer."""
++    if not hedefler:
++        return None
++    return max(hedefler, key=lambda h: h[1])
++
++
++def iz_ekle(iz: list[tuple[float, float]], nokta: tuple[float, float] | None, min_adim_m: float = 0.3) -> bool:
++    """Seyir izine nokta ekler (çok yakın noktaları atlar). Eklendiyse True."""
++    if nokta is None:
++        return False
++    if iz:
++        from mergen_navigation.dead_reckoning import haversine_mesafe
++
++        if haversine_mesafe(iz[-1][0], iz[-1][1], nokta[0], nokta[1]) < min_adim_m:
++            return False
++    iz.append((float(nokta[0]), float(nokta[1])))
++    return True
++
++
++def durum_sozlugu(
++    fsm: Kesif2027MissionFSM,
++    *,
++    aktif: bool,
++    iz: list[tuple[float, float]],
++    iz_donduruldu: bool,
++    veri_kaynagi: str,
++    driver_name: str,
++    arac: dict,
++    gps_fix: tuple[float, float] | None,
++    tespit_goruntu: str,
++    obje_karesi: str | None,
++    not_metni: str,
++) -> dict:
++    """Ekranın /api/status cevabı."""
++    hedefler = [
++        {
++            "ad": h.ad,
++            "tur": h.tur,
++            "lat": h.lat,
++            "lon": h.lon,
++            "yuzeye_cikti": r.yuzeye_cikti,
++            "varis_s": r.varis_s,
++            "giris_bildirildi": r.giris_bildirildi,
++            "giris_s": r.giris_s,
++        }
++        for h, r in zip(fsm.hedefler, fsm.sonuclar)
++    ]
++    return {
++        "aktif": aktif,
++        "durum": fsm.state.name,
++        "aktif_hedef": fsm.hedefler[fsm.active_idx].ad if fsm.hedefler else "",
++        "gecen_s": round(fsm.elapsed_s, 1),
++        "not": not_metni,
++        "veri_kaynagi": veri_kaynagi,
++        "driver_name": driver_name,
++        "arac": arac,
++        "gps_kilit": gps_fix is not None,
++        "konum": {"lat": fsm.kestirici.enlem, "lon": fsm.kestirici.boylam},
++        "hedefler": hedefler,
++        "iz": [[round(a, 7), round(b, 7)] for a, b in iz],
++        "iz_donduruldu": iz_donduruldu,
++        "son_nokta": list(fsm.son_nokta) if fsm.son_nokta else None,
++        "tespit": asdict(fsm.tespit) if fsm.tespit else None,
++        "tespit_goruntu": tespit_goruntu,
++        "bildirimler": [asdict(b) for b in fsm.bildirimler],
++        "puan": fsm.puan_ozeti(obje_karesi),
++        "izinsiz_yuzey_sayisi": fsm.izinsiz_yuzey_sayisi,
++    }
+diff --git a/src/mergen_mission/mergen_mission/kesif2027_fsm.py b/src/mergen_mission/mergen_mission/kesif2027_fsm.py
+new file mode 100644
+index 0000000..7db3458
+--- /dev/null
++++ b/src/mergen_mission/mergen_mission/kesif2027_fsm.py
+@@ -0,0 +1,471 @@
++"""TEKNOFEST 2027 İleri Kategori — Otonom Keşif ve Tespit Görevi durum makinesi.
++
++2026 Görev 1 (`gorev1_fsm.py`) temel alınarak 2027 şartnamesine (Madde 7.2-7.3) uyarlanmıştır:
++  - Plan: Kare 1 ve Kare 2 (ziyaret sırası takımın) + hakemin işlediği varış noktası.
++  - Karelere SU ALTINDAN gidilir; yalnızca karenin içinde ve varış noktasında yüzeye çıkılır.
++  - Kareler 4 m x 4 m; varış noktası kabul yarıçapı 4 m (burada güvenlik payıyla daha küçük).
++  - Obje, karelerden birinin dibindedir; kamera + görüntü işleme ile OTOMATİK bulunur.
++    Tespit anında kare adı, zaman ve tahmini koordinat kaydedilir (haritadaki işaret karenin
++    içinde olmalıdır, bu yüzden tahmini konum o karenin sınırları içine sınırlanır).
++  - Kare girişlerinde ve tespitte otomatik bildirim üretilir (Tablo 4 bonusları).
++  - Varışta seyir izinin son noktası işaretlenir ve iz dondurulur (yeni nokta çizilmez).
++  - Planlanmamış yüzeye çıkışlar sayılır (araçta GPS: en fazla 5 kez / toplam 60 sn).
++  - Puan: Kare1 20 + Kare2 20 + Tespit 15 + Doğru kare 15 + Varış 30 = 100;
++    Süre Puanı = GP x kalan/600 (yalnızca hepsi bittiyse); bonus en fazla 20; maç en fazla 220.
++
++Bu modül saf Python'dur (ROS gerektirmez) ve `scripts/test_core.sh` ile test edilir.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from enum import Enum, auto
++
++from mergen_navigation.dead_reckoning import (
++    KonumKestirici,
++    aci_farki,
++    konum_geri_hesapla,
++    konum_kaydir,
++    yerel_xy,
++)
++from mergen_sensors.ping360_core import Hedef, kare_merkezi_bul, kumele
++
++PUAN_KARE = 20
++PUAN_TESPIT = 15
++PUAN_DOGRU_KARE = 15
++PUAN_VARIS = 30
++BONUS_KUSURSUZ_SEYIR = 10
++BONUS_TESPIT_KAYDI = 5
++BONUS_KARE_GIRIS = 5
++GPS_ARAC_MAKS_CIKIS = 5
++GPS_ARAC_MAKS_SURE_S = 60.0
++
++
++def _clamp(v: float, lo: float = -1.0, hi: float = 1.0) -> float:
++    return max(lo, min(hi, v))
++
++
++class K27State(Enum):
++    BEKLEME = auto()
++    GPS_KILIT = auto()
++    DAL = auto()
++    SEYIR = auto()
++    KARE_MERKEZLE = auto()
++    YUZEYE_CIK = auto()
++    YUZEY_ISLEM = auto()
++    BITTI = auto()
++
++
++@dataclass
++class Hedef2027:
++    ad: str           # "Kare 1" | "Kare 2" | "Varış"
++    lat: float
++    lon: float
++    tur: str          # "kare" | "varis"
++
++
++@dataclass
++class TespitGirdisi:
++    """Görüntü işlemeden gelen tek karelik sonuç (elle işaretleme kabul edilmez)."""
++
++    sinif: str
++    guven: float
++
++
++@dataclass
++class TespitKaydi:
++    kare_adi: str
++    zaman_s: float
++    lat: float
++    lon: float
++    sinif: str
++    guven: float
++
++
++@dataclass
++class Bildirim:
++    tur: str          # "kare_giris" | "tespit" | "varis" | "uyari"
++    metin: str
++    zaman_s: float
++
++
++@dataclass
++class Kesif2027Config:
++    cruise_depth_m: float = 1.8
++    surface_depth_m: float = 0.28
++    depth_tol_m: float = 0.25
++    cruise_speed_ms: float = 1.0      # tam gazda kalibreli hız (m/s) — havuzda ölçülmeli!
++    cruise_surge: float = 0.80
++    align_surge: float = 0.35
++    sonar_switch_m: float = 8.5
++    square_arrive_m: float = 0.70     # kare merkezine kabul yarıçapı
++    kare_kenar_m: float = 4.0         # şartname: en az 4 m x 4 m
++    varis_kabul_m: float = 1.5        # şartname kabul yarıçapı 4 m; güvenlik payı bırakıldı
++    surface_hold_s: float = 3.5
++    max_duration_s: float = 600.0
++    kp_yaw: float = 0.028
++    gps_modu: str = "arac"            # "arac" | "samandira"
++    tespit_esik: float = 0.50
++    tespit_yaricap_m: float = 6.0     # bu mesafeden uzak karelere tespit atanmaz
++    tespit_kenar_payi_m: float = 0.30 # işaret kare sınırının bu kadar içinde tutulur
++
++
++@dataclass
++class Kesif2027StepOutput:
++    surge: float = 0.0
++    sway: float = 0.0
++    yaw_rate: float = 0.0
++    target_depth_m: float | None = None
++    state: str = "BEKLEME"
++    aktif_hedef: str = ""
++    note: str = ""
++    yeni_bildirimler: list[Bildirim] = field(default_factory=list)
++    iz_noktasi: tuple[float, float] | None = None  # seyir izine eklenecek tahmini konum
++    iz_dondur: bool = False                         # True: varışa gelindi, yeni nokta çizme
++
++
++@dataclass
++class HedefSonucu:
++    ad: str
++    tur: str
++    yuzeye_cikti: bool = False
++    varis_s: float = 0.0
++    giris_bildirildi: bool = False
++    giris_s: float = 0.0
++
++
++class Kesif2027MissionFSM:
++    def __init__(self, origin_lat: float, origin_lon: float, cfg: Kesif2027Config | None = None):
++        self.cfg = cfg or Kesif2027Config()
++        self.origin_lat = origin_lat
++        self.origin_lon = origin_lon
++        self.kestirici = KonumKestirici(origin_lat, origin_lon)
++        self.hedefler: list[Hedef2027] = []
++        self.sonuclar: list[HedefSonucu] = []
++        self.state = K27State.BEKLEME
++        self.active_idx = 0
++        self.elapsed_s = 0.0
++        self.state_s = 0.0
++        self.tespit: TespitKaydi | None = None
++        self.bildirimler: list[Bildirim] = []
++        self.son_nokta: tuple[float, float] | None = None
++        self.izinsiz_yuzey_sayisi = 0
++        self.izinsiz_yuzey_sure_s = 0.0
++        self._dalindi = False
++        self._yuzeyde = True
++        self._izinsiz_yuzeyde = False
++        self._gps_reset_for_current = False
++
++    # ------------------------------------------------------------------ plan
++    def load_plan(
++        self,
++        kareler: list[tuple[str, float, float]],
++        varis: tuple[float, float],
++    ) -> None:
++        """kareler: ziyaret sırasıyla [(ad, lat, lon), (ad, lat, lon)]; varis: (lat, lon)."""
++        if len(kareler) != 2:
++            raise ValueError("2027 görevi tam olarak 2 kare (Kare 1, Kare 2) gerektirir.")
++        self.hedefler = [Hedef2027(ad, lat, lon, "kare") for ad, lat, lon in kareler]
++        self.hedefler.append(Hedef2027("Varış", varis[0], varis[1], "varis"))
++        self.sonuclar = [HedefSonucu(ad=h.ad, tur=h.tur) for h in self.hedefler]
++        self._reset_runtime()
++
++    def _reset_runtime(self) -> None:
++        self.kestirici = KonumKestirici(self.origin_lat, self.origin_lon)
++        self.state = K27State.BEKLEME
++        self.active_idx = 0
++        self.elapsed_s = 0.0
++        self.state_s = 0.0
++        self.tespit = None
++        self.bildirimler = []
++        self.son_nokta = None
++        self.izinsiz_yuzey_sayisi = 0
++        self.izinsiz_yuzey_sure_s = 0.0
++        self._dalindi = False
++        self._yuzeyde = True
++        self._izinsiz_yuzeyde = False
++        self._gps_reset_for_current = False
++
++    def start(self) -> None:
++        if not self.hedefler:
++            raise ValueError("Önce plan (2 kare + varış) yüklenmelidir.")
++        plan = (self.hedefler, self.sonuclar)
++        self._reset_runtime()
++        self.hedefler, self.sonuclar = plan
++        self.sonuclar = [HedefSonucu(ad=h.ad, tur=h.tur) for h in self.hedefler]
++        self.state = K27State.GPS_KILIT
++
++    def _enter(self, s: K27State) -> None:
++        self.state = s
++        self.state_s = 0.0
++        if s == K27State.YUZEY_ISLEM:
++            self._gps_reset_for_current = False
++
++    def _bildir(self, tur: str, metin: str, out: list[Bildirim]) -> None:
++        b = Bildirim(tur=tur, metin=metin, zaman_s=round(self.elapsed_s, 1))
++        self.bildirimler.append(b)
++        out.append(b)
++
++    # ------------------------------------------------------- yardımcı kontroller
++    def _yuzey_takibi(self, depth_m: float, dt: float, out: list[Bildirim]) -> None:
++        """Planlanmamış yüzeye çıkışları sayar (şartname 7.3.1)."""
++        yuzeyde = depth_m <= self.cfg.surface_depth_m
++        if not yuzeyde and depth_m >= self.cfg.cruise_depth_m - self.cfg.depth_tol_m:
++            self._dalindi = True
++        planli = self.state in (K27State.GPS_KILIT, K27State.YUZEYE_CIK, K27State.YUZEY_ISLEM, K27State.BITTI)
++        if yuzeyde and self._dalindi and not planli:
++            if not self._izinsiz_yuzeyde:
++                self._izinsiz_yuzeyde = True
++                self.izinsiz_yuzey_sayisi += 1
++                self._bildir("uyari", f"Planlanmamış yüzeye çıkış #{self.izinsiz_yuzey_sayisi}", out)
++            self.izinsiz_yuzey_sure_s += dt
++        elif not yuzeyde:
++            self._izinsiz_yuzeyde = False
++        self._yuzeyde = yuzeyde
++
++    def gps_limiti_asildi(self) -> bool:
++        if self.cfg.gps_modu != "arac":
++            return self.izinsiz_yuzey_sayisi > 0
++        return (
++            self.izinsiz_yuzey_sayisi > GPS_ARAC_MAKS_CIKIS
++            or self.izinsiz_yuzey_sure_s > GPS_ARAC_MAKS_SURE_S
++        )
++
++    def _kare_giris_kontrol(self, out: list[Bildirim]) -> None:
++        h = self.hedefler[self.active_idx]
++        r = self.sonuclar[self.active_idx]
++        if h.tur != "kare" or r.giris_bildirildi:
++            return
++        dx, dy = yerel_xy(h.lat, h.lon, self.kestirici.enlem, self.kestirici.boylam)
++        yari = self.cfg.kare_kenar_m * 0.5
++        if abs(dx) <= yari and abs(dy) <= yari:
++            r.giris_bildirildi = True
++            r.giris_s = round(self.elapsed_s, 1)
++            self._bildir("kare_giris", f"{h.ad} girişi — {self._saat()}", out)
++
++    def _tespit_kontrol(self, tespit: TespitGirdisi | None, out: list[Bildirim]) -> None:
++        if tespit is None or self.tespit is not None or tespit.guven < self.cfg.tespit_esik:
++            return
++        # En yakın kareyi bul; kareden uzakta yapılan tespit puan almaz, kaydedilmez
++        en_iyi: tuple[float, Hedef2027] | None = None
++        for h in self.hedefler:
++            if h.tur != "kare":
++                continue
++            dx, dy = yerel_xy(h.lat, h.lon, self.kestirici.enlem, self.kestirici.boylam)
++            d = (dx * dx + dy * dy) ** 0.5
++            if d <= self.cfg.tespit_yaricap_m and (en_iyi is None or d < en_iyi[0]):
++                en_iyi = (d, h)
++        if en_iyi is None:
++            return
++        h = en_iyi[1]
++        dx, dy = yerel_xy(h.lat, h.lon, self.kestirici.enlem, self.kestirici.boylam)
++        sinir = max(0.0, self.cfg.kare_kenar_m * 0.5 - self.cfg.tespit_kenar_payi_m)
++        dx = max(-sinir, min(sinir, dx))
++        dy = max(-sinir, min(sinir, dy))
++        lat, lon = konum_kaydir(h.lat, h.lon, dx, dy)
++        self.tespit = TespitKaydi(
++            kare_adi=h.ad,
++            zaman_s=round(self.elapsed_s, 1),
++            lat=lat,
++            lon=lon,
++            sinif=tespit.sinif,
++            guven=float(tespit.guven),
++        )
++        self._bildir(
++            "tespit",
++            f"Obje tespit edildi: {h.ad}, {self._saat()}, tahmini konum {lat:.6f}, {lon:.6f}",
++            out,
++        )
++
++    def _saat(self) -> str:
++        t = int(self.elapsed_s)
++        return f"{t // 60:02d}:{t % 60:02d}"
++
++    # ------------------------------------------------------------------ puan
++    def puan_ozeti(self, obje_karesi: str | None = None) -> dict:
++        """obje_karesi: hakemin açıkladığı, objenin bulunduğu kare ('Kare 1' / 'Kare 2').
++        Bilinmiyorsa doğru kare puanı hesaba katılmaz."""
++        kareler = [r for r in self.sonuclar if r.tur == "kare"]
++        varis = [r for r in self.sonuclar if r.tur == "varis"]
++        gp = sum(PUAN_KARE for r in kareler if r.yuzeye_cikti)
++        tespit_ok = self.tespit is not None
++        dogru_kare = bool(tespit_ok and obje_karesi is not None and self.tespit.kare_adi == obje_karesi)
++        if tespit_ok:
++            gp += PUAN_TESPIT
++        if dogru_kare:
++            gp += PUAN_DOGRU_KARE
++        varis_ok = bool(varis and varis[0].yuzeye_cikti)
++        if varis_ok:
++            gp += PUAN_VARIS
++        hepsi = (
++            len(kareler) == 2
++            and all(r.yuzeye_cikti for r in kareler)
++            and tespit_ok
++            and dogru_kare
++            and varis_ok
++        )
++        kalan = max(0.0, self.cfg.max_duration_s - self.elapsed_s)
++        sp = gp * (kalan / self.cfg.max_duration_s) if hepsi else 0.0
++        bp = 0
++        if hepsi and self.cfg.gps_modu == "arac" and self.izinsiz_yuzey_sayisi == 0:
++            bp += BONUS_KUSURSUZ_SEYIR
++        if tespit_ok:
++            bp += BONUS_TESPIT_KAYDI
++        if len(kareler) == 2 and all(r.giris_bildirildi and r.yuzeye_cikti for r in kareler):
++            bp += BONUS_KARE_GIRIS
++        return {
++            "gorev_puani": gp,
++            "sure_puani": round(sp, 1),
++            "bonus_puani": bp,
++            "parkur_puani": round(gp + sp + bp, 1),
++            "kalan_sure_s": round(kalan, 1),
++            "dogru_kare_biliniyor": obje_karesi is not None,
++            "izinsiz_yuzey_sayisi": self.izinsiz_yuzey_sayisi,
++            "gps_limiti_asildi": self.gps_limiti_asildi(),
++        }
++
++    # ------------------------------------------------------------------ adım
++    def step(
++        self,
++        dt: float,
++        compass_deg: float,
++        depth_m: float,
++        sonar_targets: list[Hedef],
++        gps_fix: tuple[float, float] | None,
++        tespit: TespitGirdisi | None = None,
++    ) -> Kesif2027StepOutput:
++        c = self.cfg
++        yeni: list[Bildirim] = []
++        if self.state in (K27State.BEKLEME, K27State.BITTI):
++            return Kesif2027StepOutput(
++                state=self.state.name,
++                note="Plan ve BAŞLAT bekleniyor" if self.state == K27State.BEKLEME else "Görev tamamlandı",
++                iz_dondur=self.state == K27State.BITTI,
++            )
++
++        self.elapsed_s += dt
++        self.state_s += dt
++        if self.elapsed_s >= c.max_duration_s:
++            self._enter(K27State.BITTI)
++            return Kesif2027StepOutput(target_depth_m=0.0, state=self.state.name, note="10 dk süre doldu")
++
++        self._yuzey_takibi(depth_m, dt, yeni)
++        h = self.hedefler[self.active_idx]
++        r = self.sonuclar[self.active_idx]
++
++        def cikti(**kw) -> Kesif2027StepOutput:
++            o = Kesif2027StepOutput(
++                state=self.state.name,
++                aktif_hedef=h.ad,
++                yeni_bildirimler=yeni,
++                iz_noktasi=(self.kestirici.enlem, self.kestirici.boylam),
++                **kw,
++            )
++            return o
++
++        if self.state == K27State.GPS_KILIT:
++            if gps_fix is not None:
++                self.kestirici.sabitle(*gps_fix)
++                self._enter(K27State.DAL)
++                return cikti(target_depth_m=c.cruise_depth_m, note="Başlangıç GPS kilitlendi -> dalış")
++            if self.state_s >= 3.0:
++                self._enter(K27State.DAL)
++            return cikti(target_depth_m=0.2, note="Başlangıç GPS bekleniyor")
++
++        if self.state == K27State.DAL:
++            if depth_m >= c.cruise_depth_m - c.depth_tol_m:
++                self._enter(K27State.SEYIR)
++                return cikti(target_depth_m=c.cruise_depth_m, note=f"{h.ad}: su altı seyir başladı")
++            return cikti(target_depth_m=c.cruise_depth_m, note=f"Dalış ({depth_m:.2f}/{c.cruise_depth_m:.2f} m)")
++
++        if self.state == K27State.SEYIR:
++            self._tespit_kontrol(tespit, yeni)
++            self._kare_giris_kontrol(yeni)
++            dist, bearing = self.kestirici.hedefe(h.lat, h.lon)
++            err_cw = aci_farki(bearing, compass_deg)
++            surge = c.cruise_surge if abs(err_cw) < 35.0 else 0.25
++            yaw_ccw = _clamp(-err_cw * c.kp_yaw, -0.75, 0.75)
++            self.kestirici.guncelle(compass_deg, c.cruise_speed_ms * surge, dt)
++            if h.tur == "kare" and dist <= c.sonar_switch_m:
++                self._enter(K27State.KARE_MERKEZLE)
++            elif h.tur == "varis" and dist <= c.varis_kabul_m:
++                self._enter(K27State.YUZEYE_CIK)
++                return cikti(target_depth_m=0.0, note="Varış noktası -> yüzeye çıkış")
++            return cikti(
++                surge=surge,
++                yaw_rate=yaw_ccw,
++                target_depth_m=c.cruise_depth_m,
++                note=f"{h.ad}: ölü hesap {dist:.1f} m, kerteriz {bearing:.0f}°",
++            )
++
++        if self.state == K27State.KARE_MERKEZLE:
++            self._tespit_kontrol(tespit, yeni)
++            self._kare_giris_kontrol(yeni)
++            dr_dist, dr_bearing = self.kestirici.hedefe(h.lat, h.lon)
++            dr_rel = aci_farki(dr_bearing, compass_deg)
++            clustered = kumele(sonar_targets, aci_tol=8.0, mesafe_tol=0.9)
++            sq = kare_merkezi_bul(clustered, dr_rel, dr_dist, arama_yaricap_m=5.5)
++            if sq is not None:
++                c_dist, c_rel_deg, n_ropes = sq
++                abs_bearing = (compass_deg + c_rel_deg) % 360.0
++                self.kestirici.sabitle(*konum_geri_hesapla(h.lat, h.lon, abs_bearing, c_dist))
++                self._kare_giris_kontrol(yeni)
++                if c_dist <= c.square_arrive_m:
++                    self._enter(K27State.YUZEYE_CIK)
++                    return cikti(target_depth_m=0.0, note=f"{h.ad} merkezi ({n_ropes} halat) -> yüzeye çıkış")
++                surge = c.align_surge if abs(c_rel_deg) < 40.0 else 0.12
++                yaw_ccw = _clamp(-c_rel_deg * 0.032, -0.75, 0.75)
++                self.kestirici.guncelle(compass_deg, c.cruise_speed_ms * surge, dt)
++                return cikti(
++                    surge=surge,
++                    yaw_rate=yaw_ccw,
++                    target_depth_m=c.cruise_depth_m,
++                    note=f"{h.ad} Ping360 KİLİT ({n_ropes} halat): {c_dist:.2f} m",
++                )
++            if dr_dist <= c.square_arrive_m:
++                self._enter(K27State.YUZEYE_CIK)
++                return cikti(target_depth_m=0.0, note=f"{h.ad} hedef mesafesi -> yüzeye çıkış")
++            surge = c.align_surge if abs(dr_rel) < 40.0 else 0.15
++            yaw_ccw = _clamp(-dr_rel * c.kp_yaw, -0.70, 0.70)
++            self.kestirici.guncelle(compass_deg, c.cruise_speed_ms * surge, dt)
++            return cikti(
++                surge=surge,
++                yaw_rate=yaw_ccw,
++                target_depth_m=c.cruise_depth_m,
++                note=f"{h.ad} halat aranıyor ({len(clustered)} yankı, {dr_dist:.1f} m)",
++            )
++
++        if self.state == K27State.YUZEYE_CIK:
++            if depth_m <= c.surface_depth_m or self.state_s >= 12.0:
++                r.yuzeye_cikti = True
++                r.varis_s = round(self.elapsed_s, 1)
++                if h.tur == "varis":
++                    self.son_nokta = gps_fix if gps_fix is not None else (
++                        self.kestirici.enlem,
++                        self.kestirici.boylam,
++                    )
++                    self._bildir("varis", f"Varış noktasına ulaşıldı — {self._saat()}", yeni)
++                    self._enter(K27State.BITTI)
++                    o = cikti(target_depth_m=0.0, note="Görev tamamlandı: varış noktasında yüzeyde")
++                    o.iz_noktasi = self.son_nokta
++                    o.iz_dondur = True
++                    return o
++                self._enter(K27State.YUZEY_ISLEM)
++                return cikti(target_depth_m=0.0, note=f"{h.ad}: yüzeye çıkıldı")
++            return cikti(target_depth_m=0.0, note=f"{h.ad}: yüzeye çıkış ({depth_m:.2f} m)")
++
++        if self.state == K27State.YUZEY_ISLEM:
++            self._tespit_kontrol(tespit, yeni)
++            if gps_fix is not None:
++                self.kestirici.sabitle(*gps_fix)
++                self._gps_reset_for_current = True
++            if self.state_s >= c.surface_hold_s:
++                self.active_idx += 1
++                self._dalindi = False
++                self._enter(K27State.DAL)
++                nxt = self.hedefler[self.active_idx]
++                return cikti(target_depth_m=c.cruise_depth_m, note=f"{h.ad} tamam -> {nxt.ad} için dalış")
++            gps_txt = "GPS düzeltildi" if self._gps_reset_for_current else "GPS aranıyor"
++            return cikti(target_depth_m=0.0, note=f"{h.ad} yüzeyde | {gps_txt}")
++
++        return Kesif2027StepOutput(state=self.state.name)
+diff --git a/src/mergen_mission/mergen_mission/kesif2027_ui_node.py b/src/mergen_mission/mergen_mission/kesif2027_ui_node.py
+new file mode 100644
+index 0000000..3b8c6e3
+--- /dev/null
++++ b/src/mergen_mission/mergen_mission/kesif2027_ui_node.py
+@@ -0,0 +1,363 @@
++"""TEKNOFEST 2027 İleri Kategori — Komuta Kontrol ekranı (web sunucusu + ROS 2 düğümü).
++
++Şartname 7.2.3'teki zorunlu bölümler:
++  - Harita (internetsiz çalışır: metre ızgaralı yerel harita)
++  - Mesafe cetveli (iki nokta arası metre)
++  - Rota noktaları: koordinat yazarak veya haritaya tıklayarak (Kare 1, Kare 2, Varış = 3 nokta)
++  - Görevi Başlat / İptal Et butonları (BAŞLAT araç ARM ETMEZ)
++  - Canlı bilgi penceresi: anlık konum, seyir izi, irtifa, yön
++  - Kamera görüntüsü
++  - Hedef tespit gösterimi: çerçeveli tespit görüntüsü + haritada farklı simge + kare adı
++Bonuslar (Tablo 4): kare giriş bildirimi + saat, tespit saati + koordinatı.
++Varışta seyir izinin son noktası farklı işaretlenir ve iz dondurulur (7.3.1).
++Ekranın üstünde veri kaynağı (GERÇEK ARAÇ / SİMÜLASYON) her zaman görünür (7.3.2.3).
++
++Tarayıcıdan: http://<jetson-ip>:8091 (ek bağımlılık yok, saf stdlib http.server).
++"""
++
++from __future__ import annotations
++
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import json
++from pathlib import Path
++import threading
++import time
++
++import rclpy
++from rclpy.node import Node
++from sensor_msgs.msg import CompressedImage
++from std_msgs.msg import String
++from std_srvs.srv import Trigger
++
++HTML_PAGE = r"""<!DOCTYPE html>
++<html lang="tr">
++<head>
++<meta charset="utf-8"/>
++<meta name="viewport" content="width=device-width, initial-scale=1"/>
++<title>MERGENIYE — 2027 Komuta Kontrol</title>
++<style>
++  :root { --bg:#09131f; --card:#102033; --border:#1f3b5b; --green:#18b865; --red:#e04444; --cyan:#38bdf8; --amber:#fbbf24; --text:#e8f1fa; --muted:#8aa6c4; }
++  * { box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
++  body { margin:0; background:var(--bg); color:var(--text); padding:14px; }
++  header { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
++  h1 { margin:0; font-size:19px; color:var(--cyan); }
++  #kaynak { font-size:18px; font-weight:800; padding:8px 16px; border-radius:10px; letter-spacing:1px; }
++  .k-gercek { background:#124429; color:#5ef0a1; border:2px solid #5ef0a1; }
++  .k-sim { background:#4a2b0d; color:var(--amber); border:2px solid var(--amber); }
++  .k-bilinmiyor { background:#45171d; color:#f87171; border:2px solid #f87171; }
++  .grid { display:grid; grid-template-columns: 1.5fr 1fr; gap:12px; }
++  @media (max-width:1000px){ .grid{ grid-template-columns:1fr; } }
++  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:12px; }
++  .card h2 { margin:0 0 8px 0; font-size:15px; }
++  canvas { width:100%; height:520px; background:#06101a; border-radius:8px; cursor:crosshair; display:block; }
++  .row { display:grid; grid-template-columns: 100px 1fr 1fr; gap:6px; margin-bottom:6px; align-items:center; }
++  input { width:100%; background:#07111c; border:1px solid #2b4a6f; color:#fff; padding:6px; border-radius:6px; font-size:13px; }
++  button { border:none; border-radius:8px; padding:9px 12px; font-weight:700; cursor:pointer; font-size:13px; margin:3px 3px 0 0; }
++  .b-sec { background:#1e3a5f; color:#cde5ff; } .b-sec.on { background:var(--cyan); color:#041524; }
++  .b-yukle { background:var(--cyan); color:#041524; }
++  .b-baslat { background:var(--green); color:#031c0e; font-size:16px; }
++  .b-iptal { background:var(--red); color:#fff; font-size:16px; }
++  .tele { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
++  .s { background:#0b1827; border:1px solid var(--border); border-radius:8px; padding:8px; }
++  .s .k { font-size:11px; color:var(--muted); } .s .v { font-size:16px; font-weight:700; margin-top:2px; }
++  img { width:100%; border-radius:8px; background:#000; min-height:60px; display:block; }
++  #bildirim div { padding:6px 8px; border-left:4px solid var(--cyan); background:#0b1827; margin-bottom:4px; font-size:13px; }
++  #bildirim div.tespit { border-color:#f472b6; } #bildirim div.varis { border-color:var(--green); } #bildirim div.uyari { border-color:var(--red); }
++  #msg { font-size:13px; color:#7dd3fc; min-height:18px; margin-top:6px; }
++  .muted { color:var(--muted); font-size:12px; }
++</style>
++</head>
++<body>
++<header>
++  <div><h1>MERGENIYE — Komuta Kontrol (TEKNOFEST 2027 İleri Kategori)</h1>
++  <div class="muted" id="durum">Bağlanıyor...</div></div>
++  <div id="kaynak" class="k-bilinmiyor">VERİ KAYNAĞI: BİLİNMİYOR</div>
++</header>
++<div class="grid">
++  <div>
++    <div class="card">
++      <h2>Harita</h2>
++      <div>
++        <button class="b-sec" id="m-Kare 1" onclick="mod('Kare 1')">Haritadan Kare 1</button>
++        <button class="b-sec" id="m-Kare 2" onclick="mod('Kare 2')">Haritadan Kare 2</button>
++        <button class="b-sec" id="m-Varış" onclick="mod('Varış')">Haritadan Varış</button>
++        <button class="b-sec" id="m-cetvel" onclick="mod('cetvel')">Mesafe Cetveli</button>
++        <span class="muted" id="cetvel"></span>
++      </div>
++      <canvas id="harita" width="1000" height="520"></canvas>
++      <div class="muted">Kuzey yukarı · ızgara 5 m · mavi kare = görev karesi · yeşil çizgi = seyir izi · ◆ pembe = tespit edilen obje · ★ = varış son noktası. Fare tekerleği: yakınlaştır.</div>
++    </div>
++    <div class="card">
++      <h2>Rota Noktaları (ziyaret sırası) ve Varış</h2>
++      <div class="row"><b>1.</b><input id="r1ad" value="Kare 1"/><span></span></div>
++      <div class="row"><span>enlem/boylam</span><input id="r1lat" placeholder="enlem"/><input id="r1lon" placeholder="boylam"/></div>
++      <div class="row"><b>2.</b><input id="r2ad" value="Kare 2"/><span></span></div>
++      <div class="row"><span>enlem/boylam</span><input id="r2lat" placeholder="enlem"/><input id="r2lon" placeholder="boylam"/></div>
++      <div class="row"><b>Varış</b><input id="vlat" placeholder="enlem (hakem)"/><input id="vlon" placeholder="boylam (hakem)"/></div>
++      <button class="b-sec" onclick="sirayiDegistir()">Sırayı Değiştir</button>
++      <button class="b-yukle" onclick="planYukle()">Planı Araca Yükle</button>
++      <div><button class="b-baslat" onclick="baslat()">GÖREVİ BAŞLAT</button>
++      <button class="b-iptal" onclick="iptal()">GÖREVİ İPTAL ET</button></div>
++      <div class="muted">BAŞLAT aracı arm etmez. Hakem basar; sonrasında araca komut gönderilmez.</div>
++      <div id="msg"></div>
++    </div>
++  </div>
++  <div>
++    <div class="card">
++      <h2>Canlı Bilgi (Telemetri)</h2>
++      <div class="tele">
++        <div class="s"><div class="k">Anlık konum (aracın hesapladığı)</div><div class="v" id="t-konum">-</div></div>
++        <div class="s"><div class="k">İrtifa (dibe yükseklik)</div><div class="v" id="t-irtifa">-</div></div>
++        <div class="s"><div class="k">Yön (kerteriz)</div><div class="v" id="t-yon">-</div></div>
++        <div class="s"><div class="k">Derinlik</div><div class="v" id="t-derinlik">-</div></div>
++        <div class="s"><div class="k">Görev / hedef</div><div class="v" id="t-gorev">-</div></div>
++        <div class="s"><div class="k">Süre / tahmini puan</div><div class="v" id="t-puan">-</div></div>
++      </div>
++    </div>
++    <div class="card"><h2>Kamera</h2><img id="kamera" alt="kamera bekleniyor"/></div>
++    <div class="card"><h2>Hedef Tespiti</h2>
++      <div id="tespit-metin" class="muted">Henüz tespit yok.</div>
++      <img id="tespit-img" alt="" style="display:none"/>
++    </div>
++    <div class="card"><h2>Otomatik Bildirimler</h2><div id="bildirim" class="muted">-</div></div>
++  </div>
++</div>
++<script>
++const cv = document.getElementById('harita'), ctx = cv.getContext('2d');
++let S = null, secim = null, cetvelNoktalari = [], olcek = 14;  // piksel / metre
++const R = 6371000;
++function ref() {
++  if (S && S.hedefler && S.hedefler.length) { const v = S.hedefler[S.hedefler.length-1]; return [v.lat, v.lon]; }
++  const la = parseFloat(document.getElementById('vlat').value), lo = parseFloat(document.getElementById('vlon').value);
++  if (!isNaN(la) && !isNaN(lo)) return [la, lo];
++  if (S && S.konum) return [S.konum.lat, S.konum.lon];
++  return [0, 0];
++}
++function xy(lat, lon) { const [rl, ro] = ref();
++  const e = (lon-ro)*Math.PI/180*R*Math.cos(rl*Math.PI/180), n = (lat-rl)*Math.PI/180*R;
++  return [cv.width/2 + e*olcek, cv.height/2 - n*olcek]; }
++function ll(px, py) { const [rl, ro] = ref();
++  const e = (px - cv.width/2)/olcek, n = (cv.height/2 - py)/olcek;
++  return [rl + n/R*180/Math.PI, ro + e/(R*Math.cos(rl*Math.PI/180))*180/Math.PI]; }
++function mesafe(a, b) { const [x1,y1] = xy(a[0],a[1]), [x2,y2] = xy(b[0],b[1]); return Math.hypot(x2-x1, y2-y1)/olcek; }
++function kanvasNokta(ev) { const r = cv.getBoundingClientRect();
++  return [(ev.clientX - r.left) * cv.width / r.width, (ev.clientY - r.top) * cv.height / r.height]; }
++function mod(m) { secim = (secim === m) ? null : m; cetvelNoktalari = [];
++  document.querySelectorAll('.b-sec').forEach(b => b.classList.remove('on'));
++  if (secim) document.getElementById('m-'+secim).classList.add('on'); ciz(); }
++cv.addEventListener('wheel', ev => { ev.preventDefault(); olcek = Math.min(60, Math.max(1, olcek * (ev.deltaY < 0 ? 1.2 : 1/1.2))); ciz(); });
++cv.addEventListener('click', ev => {
++  const [px, py] = kanvasNokta(ev), p = ll(px, py);
++  if (secim === 'cetvel') { cetvelNoktalari.push(p); if (cetvelNoktalari.length > 2) cetvelNoktalari = [p];
++    if (cetvelNoktalari.length === 2) document.getElementById('cetvel').textContent = 'Mesafe: ' + mesafe(cetvelNoktalari[0], cetvelNoktalari[1]).toFixed(2) + ' m';
++    ciz(); return; }
++  if (!secim) return;
++  if (secim === 'Varış') { vlat.value = p[0].toFixed(7); vlon.value = p[1].toFixed(7); }
++  else { const i = (r1ad.value === secim) ? 1 : 2;
++    document.getElementById('r'+i+'lat').value = p[0].toFixed(7); document.getElementById('r'+i+'lon').value = p[1].toFixed(7); }
++  ciz();
++});
++function formNoktalari() { const out = [];
++  for (const i of [1,2]) { const la = parseFloat(document.getElementById('r'+i+'lat').value), lo = parseFloat(document.getElementById('r'+i+'lon').value);
++    if (!isNaN(la) && !isNaN(lo)) out.push({ad: document.getElementById('r'+i+'ad').value, lat: la, lon: lo}); }
++  const la = parseFloat(vlat.value), lo = parseFloat(vlon.value);
++  if (!isNaN(la) && !isNaN(lo)) out.push({ad: 'Varış', lat: la, lon: lo, varis: true});
++  return out; }
++function kare(lat, lon, renk, etiket) { const [x, y] = xy(lat, lon), h = 2*olcek;
++  ctx.strokeStyle = renk; ctx.lineWidth = 2; ctx.strokeRect(x-h, y-h, 2*h, 2*h);
++  ctx.fillStyle = renk; ctx.font = '13px sans-serif'; ctx.fillText(etiket, x-h, y-h-4); }
++function ciz() {
++  ctx.clearRect(0, 0, cv.width, cv.height);
++  ctx.strokeStyle = '#132a40'; ctx.lineWidth = 1; const adim = 5*olcek;
++  for (let x = (cv.width/2) % adim; x < cv.width; x += adim) { ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,cv.height); ctx.stroke(); }
++  for (let y = (cv.height/2) % adim; y < cv.height; y += adim) { ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(cv.width,y); ctx.stroke(); }
++  ctx.fillStyle = '#8aa6c4'; ctx.font = '12px sans-serif'; ctx.fillText('K ↑   ölçek: 5 m = ' + adim.toFixed(0) + ' px', 8, 16);
++  const noktalar = (S && S.hedefler && S.hedefler.length) ? S.hedefler.map(h => ({ad:h.ad, lat:h.lat, lon:h.lon, varis:h.tur==='varis'})) : formNoktalari();
++  let onceki = null;
++  noktalar.forEach((p, i) => {
++    if (p.varis) { const [x,y] = xy(p.lat,p.lon); ctx.strokeStyle = '#18b865'; ctx.beginPath(); ctx.arc(x, y, 4*olcek, 0, 2*Math.PI); ctx.stroke();
++      ctx.fillStyle = '#18b865'; ctx.fillText('Varış (4 m)', x+6, y-6); }
++    else kare(p.lat, p.lon, '#38bdf8', (i+1) + '. ' + p.ad);
++    const [x, y] = xy(p.lat, p.lon); if (onceki) { ctx.setLineDash([6,6]); ctx.strokeStyle='#2b4a6f'; ctx.beginPath(); ctx.moveTo(onceki[0],onceki[1]); ctx.lineTo(x,y); ctx.stroke(); ctx.setLineDash([]); }
++    onceki = [x, y];
++  });
++  if (S && S.iz && S.iz.length) { ctx.strokeStyle = '#5ef0a1'; ctx.lineWidth = 2; ctx.beginPath();
++    S.iz.forEach((p, i) => { const [x,y] = xy(p[0],p[1]); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); }); ctx.stroke(); }
++  if (S && S.son_nokta) { const [x,y] = xy(S.son_nokta[0], S.son_nokta[1]); ctx.fillStyle = '#facc15'; ctx.font = '22px sans-serif'; ctx.fillText('★', x-8, y+8);
++    ctx.font = '12px sans-serif'; ctx.fillText('SON NOKTA', x+10, y); }
++  else if (S && S.konum && S.aktif) { const [x,y] = xy(S.konum.lat, S.konum.lon); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x,y,5,0,2*Math.PI); ctx.fill(); }
++  if (S && S.tespit) { const [x,y] = xy(S.tespit.lat, S.tespit.lon); ctx.fillStyle = '#f472b6';
++    ctx.beginPath(); ctx.moveTo(x,y-10); ctx.lineTo(x+8,y); ctx.lineTo(x,y+10); ctx.lineTo(x-8,y); ctx.closePath(); ctx.fill();
++    ctx.font = '12px sans-serif'; ctx.fillText('OBJE (' + S.tespit.kare_adi + ')', x+10, y+4); }
++  if (cetvelNoktalari.length) { ctx.strokeStyle = '#fbbf24'; ctx.fillStyle = '#fbbf24'; ctx.lineWidth = 2; ctx.beginPath();
++    cetvelNoktalari.forEach((p, i) => { const [x,y] = xy(p[0],p[1]); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); ctx.fillRect(x-3,y-3,6,6); }); ctx.stroke(); }
++}
++function sirayiDegistir() { for (const k of ['ad','lat','lon']) { const a = document.getElementById('r1'+k), b = document.getElementById('r2'+k); [a.value, b.value] = [b.value, a.value]; } ciz(); }
++function mesaj(t) { document.getElementById('msg').textContent = t; }
++async function planYukle() {
++  const rota = [1,2].map(i => ({ad: document.getElementById('r'+i+'ad').value, lat: document.getElementById('r'+i+'lat').value, lon: document.getElementById('r'+i+'lon').value}));
++  const r = await fetch('/api/plan', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({rota, varis:{lat:vlat.value, lon:vlon.value}})});
++  mesaj((await r.json()).message); }
++async function baslat() { const r = await fetch('/api/baslat', {method:'POST'}); mesaj((await r.json()).message); }
++async function iptal() { const r = await fetch('/api/iptal', {method:'POST'}); mesaj((await r.json()).message); }
++function sure(s) { s = Math.max(0, Math.round(s)); return String(Math.floor(s/60)).padStart(2,'0') + ':' + String(s%60).padStart(2,'0'); }
++async function yenile() {
++  try {
++    const r = await fetch('/api/status'); S = await r.json();
++    const vk = S.veri_kaynagi || 'BİLİNMİYOR', k = document.getElementById('kaynak');
++    k.textContent = 'VERİ KAYNAĞI: ' + vk; k.className = vk === 'GERÇEK ARAÇ' ? 'k-gercek' : (vk === 'SİMÜLASYON' ? 'k-sim' : 'k-bilinmiyor');
++    const a = S.arac || {};
++    document.getElementById('durum').textContent = (a.estop ? 'ACİL DURDURMA · ' : '') + (a.armed ? 'ARM' : 'DISARM') + ' · kontrol: ' + (a.kontrol || '-') + ' · ' + (S.not || '');
++    document.getElementById('t-konum').textContent = S.konum ? S.konum.lat.toFixed(6) + ', ' + S.konum.lon.toFixed(6) : '-';
++    document.getElementById('t-irtifa').textContent = (a.irtifa_m === null || a.irtifa_m === undefined) ? 'sensör yok' : a.irtifa_m.toFixed(2) + ' m';
++    document.getElementById('t-yon').textContent = (a.yon_deg ?? '-') + '°';
++    document.getElementById('t-derinlik').textContent = (a.derinlik_m ?? '-') + ' m';
++    document.getElementById('t-gorev').textContent = (S.durum || '-') + ' · ' + (S.aktif_hedef || '-');
++    const p = S.puan || {};
++    document.getElementById('t-puan').textContent = sure(S.gecen_s || 0) + ' · ' + (p.parkur_puani ?? 0);
++    if (S.tespit) { const t = S.tespit;
++      document.getElementById('tespit-metin').innerHTML = '<b>' + t.kare_adi + '</b> · ' + sure(t.zaman_s) + ' · ' + t.lat.toFixed(6) + ', ' + t.lon.toFixed(6) + ' · ' + t.sinif + ' (' + t.guven.toFixed(2) + ')';
++      if (S.tespit_goruntu) { const im = document.getElementById('tespit-img'); im.style.display = 'block'; im.src = '/tespit/' + S.tespit_goruntu; } }
++    document.getElementById('bildirim').innerHTML = (S.bildirimler || []).slice().reverse().map(b => '<div class="' + b.tur + '">' + b.metin + '</div>').join('') || '-';
++    document.getElementById('kamera').src = '/api/kamera.jpg?t=' + Date.now();
++    ciz();
++  } catch (e) { document.getElementById('durum').textContent = 'Bağlantı yok'; }
++}
++setInterval(yenile, 700); yenile();
++</script>
++</body>
++</html>
++"""
++
++
++class Kesif2027UINode(Node):
++    def __init__(self):
++        super().__init__("kesif2027_ui_node")
++        self.declare_parameter("port", 8091)
++        self.declare_parameter("photo_dir", "/ros2_ws/gorev1_fotograflar")
++        self.declare_parameter("camera_topic", "/front_camera/image_raw/compressed")
++        self._port = int(self.get_parameter("port").value)
++        self._photo_dir = Path(str(self.get_parameter("photo_dir").value)).expanduser()
++        self._lock = threading.Lock()
++        self._status = "{}"
++        self._jpeg: bytes | None = None
++        self._pub_plan = self.create_publisher(String, "/kesif2027/plan_json", 10)
++        self.create_subscription(String, "/kesif2027/status_json", self._on_status, 10)
++        self.create_subscription(
++            CompressedImage, str(self.get_parameter("camera_topic").value), self._on_img, 2
++        )
++        self._cli_baslat = self.create_client(Trigger, "/kesif2027/baslat")
++        self._cli_iptal = self.create_client(Trigger, "/kesif2027/iptal")
++        self._start_http()
++        self.get_logger().info(f"2027 Komuta Kontrol ekranı: http://0.0.0.0:{self._port}")
++
++    def _on_status(self, msg: String) -> None:
++        with self._lock:
++            self._status = msg.data
++
++    def _on_img(self, msg: CompressedImage) -> None:
++        if "jpeg" in msg.format or "jpg" in msg.format:
++            with self._lock:
++                self._jpeg = bytes(msg.data)
++
++    def _cagir(self, cli, ad: str) -> dict:
++        if not cli.service_is_ready():
++            return {"ok": False, "message": f"{ad} servisi hazır değil (görev yöneticisi çalışıyor mu?)"}
++        fut = cli.call_async(Trigger.Request())
++        t0 = time.time()
++        while not fut.done() and time.time() - t0 < 3.0:
++            time.sleep(0.05)
++        if not fut.done():
++            return {"ok": False, "message": f"{ad}: cevap gelmedi"}
++        res = fut.result()
++        return {"ok": bool(res.success), "message": res.message}
++
++    def _start_http(self) -> None:
++        node = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def log_message(self, format, *args):
++                pass
++
++            def _send(self, code: int, body: bytes, ctype: str) -> None:
++                self.send_response(code)
++                self.send_header("Content-Type", ctype)
++                self.send_header("Cache-Control", "no-store")
++                self.send_header("Content-Length", str(len(body)))
++                self.end_headers()
++                self.wfile.write(body)
++
++            def _json(self, obj: dict, code: int = 200) -> None:
++                self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
++
++            def do_GET(self):
++                path = self.path.split("?", 1)[0]
++                if path == "/":
++                    self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
++                elif path == "/api/status":
++                    with node._lock:
++                        body = node._status.encode("utf-8")
++                    self._send(200, body, "application/json; charset=utf-8")
++                elif path == "/api/kamera.jpg":
++                    with node._lock:
++                        jpg = node._jpeg
++                    if jpg is None:
++                        self._send(404, b"", "image/jpeg")
++                    else:
++                        self._send(200, jpg, "image/jpeg")
++                elif path.startswith("/tespit/"):
++                    name = Path(path[len("/tespit/"):]).name  # dizin dışına çıkışı engelle
++                    f = node._photo_dir / name
++                    if name.startswith("tespit_") and name.endswith(".jpg") and f.is_file():
++                        self._send(200, f.read_bytes(), "image/jpeg")
++                    else:
++                        self._send(404, b"", "text/plain")
++                else:
++                    self._send(404, b"", "text/plain")
++
++            def do_POST(self):
++                path = self.path.split("?", 1)[0]
++                if path == "/api/plan":
++                    n = int(self.headers.get("Content-Length", "0") or 0)
++                    try:
++                        data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
++                        from .kesif2027_arayuz import plani_coz
++
++                        kareler, varis = plani_coz(data)
++                    except Exception as exc:
++                        self._json({"ok": False, "message": f"Plan hatası: {exc}"}, 400)
++                        return
++                    payload = {
++                        "rota": [{"ad": a, "lat": la, "lon": lo} for a, la, lo in kareler],
++                        "varis": {"lat": varis[0], "lon": varis[1]},
++                    }
++                    node._pub_plan.publish(String(data=json.dumps(payload)))
++                    self._json({"ok": True, "message": "Plan araca gönderildi: " + " -> ".join(k[0] for k in kareler) + " -> Varış"})
++                elif path == "/api/baslat":
++                    self._json(node._cagir(node._cli_baslat, "Başlat"))
++                elif path == "/api/iptal":
++                    self._json(node._cagir(node._cli_iptal, "İptal"))
++                else:
++                    self._json({"ok": False, "message": "bilinmeyen istek"}, 404)
++
++        self._httpd = ThreadingHTTPServer(("0.0.0.0", self._port), Handler)
++        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
++
++    def destroy_node(self):
++        try:
++            self._httpd.shutdown()
++        except Exception:
++            pass
++        super().destroy_node()
++
++
++def main(args=None):
++    rclpy.init(args=args)
++    node = Kesif2027UINode()
++    try:
++        rclpy.spin(node)
++    except KeyboardInterrupt:
++        pass
++    finally:
++        node.destroy_node()
++        rclpy.shutdown()
+diff --git a/src/mergen_mission/mergen_mission/mission_manager_node.py b/src/mergen_mission/mergen_mission/mission_manager_node.py
+index 73f936c..88a73b5 100644
+--- a/src/mergen_mission/mergen_mission/mission_manager_node.py
++++ b/src/mergen_mission/mergen_mission/mission_manager_node.py
+@@ -6,6 +6,9 @@
+   - `red_black_track`  : 5 köşeli kırmızı-siyah şerit parkuru
+   - `open_water_buoy`  : Ping360 + Dead Reckoning açık su şamandıra görevi
+   - `yildizlar_g1`     : TEKNOFEST 2026 Yıldızlar Görev 1 (3 waypoint + koşullu kamera)
++  - `kesif_2027`       : TEKNOFEST 2027 İleri Kategori Otonom Keşif ve Tespit
++                         (plan: /kesif2027/plan_json, başlat: /kesif2027/baslat, iptal: /kesif2027/iptal;
++                          BAŞLAT araç ARM ETMEZ — arm takımın kendi güvenlik prosedürüyle yapılır)
+ """
+ 
+ from __future__ import annotations
+@@ -18,7 +21,8 @@ import cv2
+ import numpy as np
+ import rclpy
+ from geometry_msgs.msg import Twist
+-from mergen_interfaces.msg import LaneState, SonarTarget, SonarTargetArray, VehicleState
++from mergen_interfaces.msg import LaneState, SonarTarget, SonarTargetArray, TargetArray, VehicleState
++from mergen_hardware.veri_kaynagi import veri_kaynagi_etiketi
+ from mergen_interfaces.srv import SetDepth, SetMission, TurnRelative
+ from mergen_navigation.dead_reckoning import konum_kaydir
+ from mergen_sensors.ping360_core import Hedef
+@@ -28,6 +32,8 @@ from std_msgs.msg import String
+ from std_srvs.srv import SetBool, Trigger
+ 
+ from .gorev1_fsm import Gorev1Config, Gorev1MissionFSM, WaypointTask
++from .kesif2027_arayuz import durum_sozlugu, en_iyi_tespit, iz_ekle, plani_coz
++from .kesif2027_fsm import K27State, Kesif2027Config, Kesif2027MissionFSM, TespitGirdisi
+ from .gorev2_fsm import (
+     Gorev22Config,
+     Gorev22MissionFSM,
+@@ -77,6 +83,8 @@ class MissionManagerNode(Node):
+         self.declare_parameter("origin_lat", 40.720000)
+         self.declare_parameter("origin_lon", 29.820000)
+         self.declare_parameter("photo_dir", "/ros2_ws/gorev1_fotograflar")
++        self.declare_parameter("kesif_gps_modu", "arac")  # "arac" | "samandira"
++        self.declare_parameter("kesif_tespit_esik", 0.5)
+ 
+         self._mission = str(self.get_parameter("initial_mission").value)
+         self._photo_dir = Path(str(self.get_parameter("photo_dir").value)).expanduser()
+@@ -105,9 +113,19 @@ class MissionManagerNode(Node):
+         self._g22_fsm = Gorev22MissionFSM(Gorev22Config())
+         self._last_depth_sent: float | None = None
+ 
++        # --- 2027 Otonom Keşif ve Tespit ---
++        self._k27_fsm = self._yeni_k27_fsm()
++        self._k27_iz: list[tuple[float, float]] = []
++        self._k27_iz_dondu = False
++        self._k27_tespit_son: tuple[str, float, list[float], float] | None = None
++        self._k27_tespit_goruntu = ""
++        self._k27_obje_karesi: str | None = None
++        self._k27_not = "Plan bekleniyor"
++
+         self._pub_cmd = self.create_publisher(Twist, "/cmd_vel/autonomy", 10)
+         self._pub_status = self.create_publisher(String, "/mission/status", 10)
+         self._pub_g1_status = self.create_publisher(String, "/gorev1/status_json", 10)
++        self._pub_k27_status = self.create_publisher(String, "/kesif2027/status_json", 10)
+ 
+         self.create_subscription(VehicleState, "/auv/state", self._on_state, 10)
+         self.create_subscription(LaneState, "/perception/lane", self._on_lane, 10)
+@@ -117,18 +135,25 @@ class MissionManagerNode(Node):
+         self.create_subscription(NavSatFix, "/auv/gps", self._on_gps, 10)
+         self.create_subscription(Image, "/front_camera/image_raw", self._on_front_img, 5)
+         self.create_subscription(String, "/gorev1/plan_json", self._on_g1_plan, 10)
++        self.create_subscription(String, "/kesif2027/plan_json", self._on_k27_plan, 10)
++        self.create_subscription(String, "/kesif2027/obje_karesi", self._on_k27_obje_karesi, 10)
++        self.create_subscription(TargetArray, "/perception/targets", self._on_targets, 10)
+ 
+         self._cli_depth = self.create_client(SetDepth, "/auv/set_depth")
+         self._cli_turn = self.create_client(TurnRelative, "/auv/turn_relative")
+         self._cli_stop = self.create_client(Trigger, "/auv/stop")
+         self._cli_arm = self.create_client(SetBool, "/auv/set_armed")
++        self._cli_reset_takeover = self.create_client(Trigger, "/arbiter/reset_takeover")
+ 
+         self.create_service(SetMission, "/mission/set", self._srv_set_mission)
+         self.create_service(Trigger, "/gorev1/start", self._srv_g1_start)
++        self.create_service(Trigger, "/kesif2027/baslat", self._srv_k27_baslat)
++        self.create_service(Trigger, "/kesif2027/iptal", self._srv_k27_iptal)
+ 
+         self._dt = 1.0 / max(1.0, float(self.get_parameter("tick_hz").value))
+         self.create_timer(self._dt, self._on_timer)
+         self.create_timer(0.5, self._publish_g1_status)
++        self.create_timer(0.5, self._publish_k27_status)
+         self._activate_mission(self._mission)
+         self.get_logger().info(f"mission_manager_node hazır (active={self._mission})")
+ 
+@@ -191,6 +216,146 @@ class MissionManagerNode(Node):
+         self._publish_g1_status()
+         return res
+ 
++    # ------------------------------------------------------------- 2027 keşif
++    def _yeni_k27_fsm(self) -> Kesif2027MissionFSM:
++        return Kesif2027MissionFSM(
++            float(self.get_parameter("origin_lat").value),
++            float(self.get_parameter("origin_lon").value),
++            Kesif2027Config(
++                cruise_depth_m=float(self.get_parameter("cruise_depth_m").value),
++                gps_modu=str(self.get_parameter("kesif_gps_modu").value),
++                tespit_esik=float(self.get_parameter("kesif_tespit_esik").value),
++            ),
++        )
++
++    def _on_k27_plan(self, msg: String) -> None:
++        if self._mission == "kesif_2027" and self._k27_fsm.state not in (K27State.BEKLEME, K27State.BITTI):
++            self.get_logger().warn("Görev sürerken plan değiştirilemez.")
++            return
++        try:
++            kareler, varis = plani_coz(json.loads(msg.data))
++        except Exception as exc:
++            self._k27_not = f"Plan hatası: {exc}"
++            self.get_logger().error(self._k27_not)
++            return
++        self._k27_fsm = self._yeni_k27_fsm()
++        self._k27_fsm.load_plan(kareler, varis)
++        self._k27_iz = []
++        self._k27_iz_dondu = False
++        self._k27_tespit_goruntu = ""
++        self._k27_obje_karesi = None
++        self._k27_not = "Plan yüklendi: " + " -> ".join(k[0] for k in kareler) + " -> Varış"
++        self.get_logger().info(self._k27_not)
++
++    def _on_k27_obje_karesi(self, msg: String) -> None:
++        ad = msg.data.strip()
++        self._k27_obje_karesi = ad if ad in ("Kare 1", "Kare 2") else None
++
++    def _on_targets(self, msg: TargetArray) -> None:
++        hedefler = [(t.class_name, float(t.confidence), list(t.bbox)) for t in msg.targets]
++        best = en_iyi_tespit(hedefler)
++        self._k27_tespit_son = None if best is None else (best[0], best[1], best[2], self._now_s())
++
++    def _srv_k27_baslat(self, _req: Trigger.Request, res: Trigger.Response):
++        if not self._k27_fsm.hedefler:
++            res.success, res.message = False, "Önce plan yükleyin (2 kare + varış)."
++            return res
++        self._activate_mission("kesif_2027")
++        self._k27_iz = []
++        self._k27_iz_dondu = False
++        self._k27_tespit_goruntu = ""
++        if self._cli_reset_takeover.service_is_ready():
++            self._cli_reset_takeover.call_async(Trigger.Request())
++        self._k27_fsm.start()
++        armed = bool(self.vehicle_state.armed) if self.vehicle_state else False
++        res.success = True
++        res.message = "Otonom keşif görevi başladı." + ("" if armed else " UYARI: araç DISARM, motorlar dönmez.")
++        self._k27_not = res.message
++        self.get_logger().info(res.message)
++        return res
++
++    def _srv_k27_iptal(self, _req: Trigger.Request, res: Trigger.Response):
++        if self._mission == "kesif_2027":
++            self._k27_fsm._enter(K27State.BITTI)
++            self._activate_mission("idle")
++            self._pub_cmd.publish(Twist())
++            self.call_stop()
++        self._k27_not = "Görev İPTAL edildi."
++        res.success, res.message = True, self._k27_not
++        self.get_logger().warn(res.message)
++        return res
++
++    def _k27_tespit_kaydet(self) -> None:
++        """Tespit anındaki kamera görüntüsünü çerçeve, zaman ve koordinatla kaydeder."""
++        t = self._k27_fsm.tespit
++        if t is None or self._last_front_frame is None:
++            return
++        img = self._last_front_frame.copy()
++        if self._k27_tespit_son is not None:
++            x1, y1, x2, y2 = (int(v) for v in self._k27_tespit_son[2])
++            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 255), 3)
++            cv2.putText(img, f"{t.sinif} {t.guven:.2f}", (x1, max(18, y1 - 6)),
++                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
++        dk, sn = divmod(int(t.zaman_s), 60)
++        cv2.rectangle(img, (0, 0), (img.shape[1], 34), (12, 24, 38), -1)
++        cv2.putText(img, f"TESPIT {t.kare_adi} | {dk:02d}:{sn:02d} | {t.lat:.6f}, {t.lon:.6f}",
++                    (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (90, 255, 140), 1)
++        self._photo_dir.mkdir(parents=True, exist_ok=True)
++        fname = f"tespit_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
++        cv2.imwrite(str(self._photo_dir / fname), img)
++        self._k27_tespit_goruntu = fname
++
++    def _k27_adim(self) -> str:
++        compass = float(self.vehicle_state.yaw_deg) if self.vehicle_state else 0.0
++        depth = float(self.vehicle_state.depth_m) if self.vehicle_state else 0.2
++        tespit = None
++        if self._k27_tespit_son is not None and (self._now_s() - self._k27_tespit_son[3]) < 0.5:
++            tespit = TespitGirdisi(self._k27_tespit_son[0], self._k27_tespit_son[1])
++        onceki = self._k27_fsm.tespit
++        out = self._k27_fsm.step(self._dt, compass, depth, list(self._sonar_targets), self._gps_fix, tespit)
++        if onceki is None and self._k27_fsm.tespit is not None:
++            self._k27_tespit_kaydet()
++        if not self._k27_iz_dondu:
++            iz_ekle(self._k27_iz, out.iz_noktasi)
++            if out.iz_dondur:
++                if out.iz_noktasi is not None and (not self._k27_iz or self._k27_iz[-1] != out.iz_noktasi):
++                    self._k27_iz.append(out.iz_noktasi)
++                self._k27_iz_dondu = True
++        twist = Twist()
++        twist.linear.x = float(out.surge)
++        twist.linear.y = float(out.sway)
++        twist.angular.z = float(out.yaw_rate)
++        if out.target_depth_m is not None:
++            self.call_set_depth(out.target_depth_m)
++        self._pub_cmd.publish(twist)
++        self._k27_not = out.note or self._k27_not
++        return f"kesif_2027:{out.state} ({out.aktif_hedef} | {out.note})"
++
++    def _publish_k27_status(self) -> None:
++        vs = self.vehicle_state
++        driver = vs.driver_name if vs else ""
++        payload = durum_sozlugu(
++            self._k27_fsm,
++            aktif=self._mission == "kesif_2027",
++            iz=self._k27_iz,
++            iz_donduruldu=self._k27_iz_dondu,
++            veri_kaynagi=veri_kaynagi_etiketi(driver),
++            driver_name=driver,
++            arac={
++                "derinlik_m": round(float(vs.depth_m), 2) if vs else None,
++                "yon_deg": round(float(vs.yaw_deg), 1) if vs else None,
++                "irtifa_m": None,  # Altimetre henüz yok (şartname 7.2.2 zorunlu) -> eklenecek
++                "armed": bool(vs.armed) if vs else False,
++                "estop": bool(vs.estop_active) if vs else False,
++                "kontrol": vs.active_control_source if vs else "",
++            },
++            gps_fix=self._gps_fix,
++            tespit_goruntu=self._k27_tespit_goruntu,
++            obje_karesi=self._k27_obje_karesi,
++            not_metni=self._k27_not,
++        )
++        self._pub_k27_status.publish(String(data=json.dumps(payload, ensure_ascii=False)))
++
+     def _capture_wp_photo(self, wp_index: int) -> None:
+         self._photo_dir.mkdir(parents=True, exist_ok=True)
+         ts = time.strftime("%Y%m%d_%H%M%S")
+@@ -225,6 +390,9 @@ class MissionManagerNode(Node):
+     def _publish_g1_status(self) -> None:
+         payload = {
+             "active_mission": self._mission,
++            # 2027 şartname 7.3.2.3: ekranda verinin gerçek araçtan mı simülasyondan mı geldiği
++            "driver_name": self.vehicle_state.driver_name if self.vehicle_state else "",
++            "veri_kaynagi": veri_kaynagi_etiketi(self.vehicle_state.driver_name if self.vehicle_state else ""),
+             "state": self._g1_fsm.state.name,
+             "active_wp": min(self._g1_fsm.active_idx + 1, len(self._g1_fsm.waypoints)) if self._g1_fsm.waypoints else 0,
+             "elapsed_s": round(self._g1_fsm.elapsed_s, 1),
+@@ -314,7 +482,7 @@ class MissionManagerNode(Node):
+             self._cli_arm.call_async(req)
+ 
+     def _activate_mission(self, name: str) -> tuple[bool, str]:
+-        valid = ("idle", "lane_patrol", "red_black_track", "open_water_buoy", "yildizlar_g1", "yildizlar_g2", "yildizlar_g2_2")
++        valid = ("idle", "lane_patrol", "red_black_track", "open_water_buoy", "yildizlar_g1", "yildizlar_g2", "yildizlar_g2_2", "kesif_2027")
+         if name not in valid:
+             return False, f"Bilinmeyen görev: {name!r} (geçerli: {', '.join(valid)})"
+ 
+@@ -440,6 +608,8 @@ class MissionManagerNode(Node):
+                 self.call_set_depth(out.target_depth_m)
+             status_text = f"yildizlar_g2_2:{out.state} ({out.note})"
+             self._pub_cmd.publish(twist)
++        elif self._mission == "kesif_2027":
++            status_text = self._k27_adim()
+         elif self._mission == "yildizlar_g1":
+             compass = float(self.vehicle_state.yaw_deg) if self.vehicle_state else 0.0
+             depth = float(self.vehicle_state.depth_m) if self.vehicle_state else 0.2
+diff --git a/src/mergen_mission/mergen_mission/referee_ui_node.py b/src/mergen_mission/mergen_mission/referee_ui_node.py
+index 8b39025..5bfdf69 100644
+--- a/src/mergen_mission/mergen_mission/referee_ui_node.py
++++ b/src/mergen_mission/mergen_mission/referee_ui_node.py
+@@ -65,6 +65,10 @@ HTML_PAGE = """<!DOCTYPE html>
+   .photo-card { background:#0b1827; border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+   .photo-card img { width:100%; display:block; }
+   .photo-card .cap { padding:6px 8px; font-size:11px; color:var(--cyan); }
++  #kaynak { font-size:18px; font-weight:800; padding:8px 16px; border-radius:10px; letter-spacing:1px; }
++  .k-gercek { background:#124429; color:#5ef0a1; border:2px solid #5ef0a1; }
++  .k-sim { background:#4a2b0d; color:#fbbf24; border:2px solid #fbbf24; }
++  .k-bilinmiyor { background:#45171d; color:#f87171; border:2px solid #f87171; }
+   #msg { margin-top:10px; font-size:13px; min-height:20px; color:#7dd3fc; }
+ </style>
+ </head>
+@@ -75,6 +79,7 @@ HTML_PAGE = """<!DOCTYPE html>
+       <h1>MERGENIYE — Görev 1 Kullanıcı Arayüzü</h1>
+       <div class="sub">TEKNOFEST 2026 Yıldızlar · 3 Karesel Waypoint + Koşullu Kamera Konfigürasyonu (DVL'siz: Ölü Hesap + Ping360 + Yüzey GPS)</div>
+     </div>
++    <div id="kaynak" class="k-bilinmiyor" title="Veri kaynağı (2027 şartname 7.3.2.3)">VERİ KAYNAĞI: BİLİNMİYOR</div>
+     <div id="badge" class="pill p-warn">BAĞLANIYOR...</div>
+   </header>
+ 
+@@ -183,6 +188,10 @@ async function poll() {
+   try {
+     const r = await fetch('/api/status');
+     const s = await r.json();
++    const kaynak = document.getElementById('kaynak');
++    const vk = s.veri_kaynagi || 'BİLİNMİYOR';
++    kaynak.textContent = 'VERİ KAYNAĞI: ' + vk;
++    kaynak.className = vk === 'GERÇEK ARAÇ' ? 'k-gercek' : (vk === 'SİMÜLASYON' ? 'k-sim' : 'k-bilinmiyor');
+     const badge = document.getElementById('badge');
+     badge.textContent = s.estop ? 'ACİL DURDURMA' : (s.armed ? 'ARM · OTONOM' : 'HAZIR (DISARM)');
+     badge.className = 'pill ' + (s.estop ? 'p-no' : (s.armed ? 'p-ok' : 'p-warn'));
+diff --git a/src/mergen_mission/package.xml b/src/mergen_mission/package.xml
+index 6f1bbcf..91ca365 100644
+--- a/src/mergen_mission/package.xml
++++ b/src/mergen_mission/package.xml
+@@ -15,6 +15,7 @@
+   <exec_depend>mergen_interfaces</exec_depend>
+   <exec_depend>mergen_navigation</exec_depend>
+   <exec_depend>mergen_sensors</exec_depend>
++  <exec_depend>mergen_hardware</exec_depend>
+ 
+   <export>
+     <build_type>ament_python</build_type>
+diff --git a/src/mergen_mission/setup.py b/src/mergen_mission/setup.py
+index c45bc91..e5489cb 100644
+--- a/src/mergen_mission/setup.py
++++ b/src/mergen_mission/setup.py
+@@ -20,6 +20,7 @@ setup(
+         "console_scripts": [
+             "mission_manager_node = mergen_mission.mission_manager_node:main",
+             "referee_ui_node = mergen_mission.referee_ui_node:main",
++            "kesif2027_ui_node = mergen_mission.kesif2027_ui_node:main",
+         ],
+     },
+ )
+diff --git a/src/mergen_mission/test/test_kesif2027.py b/src/mergen_mission/test/test_kesif2027.py
+new file mode 100644
+index 0000000..afe0580
+--- /dev/null
++++ b/src/mergen_mission/test/test_kesif2027.py
+@@ -0,0 +1,136 @@
++"""TEKNOFEST 2027 İleri Kategori keşif görevi testleri (DVL'siz, akıntılı kapalı döngü)."""
++
++import math
++import unittest
++
++from mergen_mission.kesif2027_fsm import K27State, Kesif2027Config, Kesif2027MissionFSM, TespitGirdisi
++from mergen_navigation.dead_reckoning import haversine_mesafe, yerel_xy
++from mergen_sensors.ping360_core import simulate_sonar_targets
++from mergen_sim.flight_controller import GzFlightController
++from mergen_sim.gorev1_layout import GOREV1_SQUARES, ORIGIN_LAT, ORIGIN_LON, all_buoy_ropes_xy, enu_to_latlon
++
++
++def _calistir(fsm, obje_merkezi, cur=(0.06, 0.04), dalga_ciktisi_s=None, max_adim=3000):
++    ctrl = GzFlightController(max_depth_m=4.6)
++    ctrl.set_armed(True)
++    buoys = all_buoy_ropes_xy()
++    rx, ry, rz = 0.0, 0.0, -0.2
++    yaw_enu = math.pi / 2.0
++    dt = 0.1
++    yuzey = {}
++    min_derinlik_seyirde = 99.0
++    iz = []
++    for step in range(max_adim):
++        t = step * dt
++        depth = max(0.0, -rz)
++        if dalga_ciktisi_s is not None and dalga_ciktisi_s[0] <= t < dalga_ciktisi_s[1]:
++            depth = 0.1  # dalga/hata nedeniyle kısa süreli yüzeye çıkış
++        compass = (90.0 - math.degrees(yaw_enu)) % 360.0
++        ctrl.depth_m = depth
++        ctrl.yaw_compass_deg = compass
++        gps_fix = enu_to_latlon(rx, ry) if depth < 0.35 else None
++        sonar = simulate_sonar_targets(rx, ry, compass, buoys, max_range_m=14.0, width_deg=360.0)
++        # Basit kamera modeli: obje 2.5 m içindeyse dedektör bulur
++        ox, oy = obje_merkezi
++        tespit = TespitGirdisi("hedef", 0.9) if math.hypot(rx - ox, ry - oy) < 2.5 and depth > 0.5 else None
++
++        out = fsm.step(dt, compass, depth, sonar, gps_fix, tespit)
++        if out.iz_noktasi is not None and not (iz and iz[-1] == out.iz_noktasi):
++            iz.append(out.iz_noktasi)
++        if out.target_depth_m is not None:
++            ctrl.set_depth(out.target_depth_m)
++        ctrl.set_cmd(out.surge, out.sway, 0.0, out.yaw_rate, t)
++        vx, vy, vz, wz, _ = ctrl.compute(t)
++        cyaw, syaw = math.cos(yaw_enu), math.sin(yaw_enu)
++        rx += (vx * cyaw - vy * syaw + cur[0]) * dt
++        ry += (vx * syaw + vy * cyaw + cur[1]) * dt
++        rz = min(0.0, max(-4.8, rz + vz * dt))
++        yaw_enu += wz * dt
++        if out.state in ("SEYIR", "KARE_MERKEZLE") and dalga_ciktisi_s is None:
++            min_derinlik_seyirde = min(min_derinlik_seyirde, max(0.0, -rz))
++        if out.state in ("YUZEY_ISLEM", "BITTI") and out.aktif_hedef not in yuzey:
++            yuzey[out.aktif_hedef] = (rx, ry)
++        if fsm.state == K27State.BITTI:
++            break
++    return yuzey, min_derinlik_seyirde, iz
++
++
++class TestKesif2027(unittest.TestCase):
++    def _plan(self, fsm):
++        # Kare 1 = Alan B, Kare 2 = Alan A (ziyaret sırası takımın kararı); varış başlangıç yakını
++        kare1 = GOREV1_SQUARES[1][2]
++        kare2 = GOREV1_SQUARES[0][2]
++        fsm.load_plan(
++            [("Kare 1", *enu_to_latlon(*kare1)), ("Kare 2", *enu_to_latlon(*kare2))],
++            enu_to_latlon(1.0, 1.0),
++        )
++        return kare1, kare2
++
++    def test_tam_gorev_akintili(self):
++        fsm = Kesif2027MissionFSM(ORIGIN_LAT, ORIGIN_LON, Kesif2027Config(cruise_depth_m=1.8))
++        kare1, kare2 = self._plan(fsm)
++        fsm.start()
++        yuzey, min_d, iz = _calistir(fsm, obje_merkezi=kare2)
++
++        self.assertEqual(fsm.state, K27State.BITTI)
++        # Geçişlerde hep su altında
++        self.assertGreater(min_d, 1.0)
++        self.assertEqual(fsm.izinsiz_yuzey_sayisi, 0)
++        # Her iki karede, karenin içinde yüzeye çıkış (4 m x 4 m -> yarı kenar 2 m)
++        for ad, (cx, cy) in (("Kare 1", kare1), ("Kare 2", kare2)):
++            sx, sy = yuzey[ad]
++            self.assertLessEqual(abs(sx - cx), 2.0, ad)
++            self.assertLessEqual(abs(sy - cy), 2.0, ad)
++        # Tespit doğru karede ve haritadaki işaret karenin içinde
++        self.assertIsNotNone(fsm.tespit)
++        self.assertEqual(fsm.tespit.kare_adi, "Kare 2")
++        k2_lat, k2_lon = enu_to_latlon(*kare2)
++        dx, dy = yerel_xy(k2_lat, k2_lon, fsm.tespit.lat, fsm.tespit.lon)
++        self.assertLessEqual(abs(dx), 2.0)
++        self.assertLessEqual(abs(dy), 2.0)
++        # Varış: son nokta planlanan noktaya 4 m'den yakın, iz dondu
++        v_lat, v_lon = enu_to_latlon(1.0, 1.0)
++        self.assertLess(haversine_mesafe(*fsm.son_nokta, v_lat, v_lon), 4.0)
++        self.assertEqual(iz[-1], fsm.son_nokta)
++        # Otomatik bildirimler: 2 kare girişi + tespit + varış
++        turler = [b.tur for b in fsm.bildirimler]
++        self.assertEqual(turler.count("kare_giris"), 2)
++        self.assertIn("tespit", turler)
++        self.assertIn("varis", turler)
++        # Puan: hakem objenin Kare 2'de olduğunu açıklarsa GP=100 ve bonus=20
++        p = fsm.puan_ozeti(obje_karesi="Kare 2")
++        self.assertEqual(p["gorev_puani"], 100)
++        self.assertEqual(p["bonus_puani"], 20)
++        self.assertGreater(p["sure_puani"], 0.0)
++        self.assertLessEqual(p["parkur_puani"], 220)
++        # Yanlış kare: doğru kare puanı ve süre puanı yok
++        p2 = fsm.puan_ozeti(obje_karesi="Kare 1")
++        self.assertEqual(p2["gorev_puani"], 85)
++        self.assertEqual(p2["sure_puani"], 0.0)
++
++    def test_planlanmamis_yuzeye_cikis_sayilir(self):
++        fsm = Kesif2027MissionFSM(ORIGIN_LAT, ORIGIN_LON, Kesif2027Config(cruise_depth_m=1.8))
++        _k1, k2 = self._plan(fsm)
++        fsm.start()
++        _calistir(fsm, obje_merkezi=k2, dalga_ciktisi_s=(12.0, 13.0))
++        self.assertEqual(fsm.izinsiz_yuzey_sayisi, 1)
++        self.assertFalse(fsm.gps_limiti_asildi())
++        self.assertEqual(fsm.puan_ozeti("Kare 2")["bonus_puani"], 10)  # kusursuz seyir yok
++
++    def test_kare_disi_tespit_kaydedilmez(self):
++        fsm = Kesif2027MissionFSM(ORIGIN_LAT, ORIGIN_LON)
++        self._plan(fsm)
++        fsm.start()
++        fsm.state = K27State.SEYIR
++        # Araç başlangıçta (kareler 10+ m uzakta): tespit kareye atanmamalı
++        fsm.step(0.1, 0.0, 1.8, [], None, TespitGirdisi("hedef", 0.95))
++        self.assertIsNone(fsm.tespit)
++
++    def test_plan_iki_kare_ister(self):
++        fsm = Kesif2027MissionFSM(ORIGIN_LAT, ORIGIN_LON)
++        with self.assertRaises(ValueError):
++            fsm.load_plan([("Kare 1", 40.0, 29.0)], (40.0, 29.0))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/mergen_mission/test/test_kesif2027_arayuz.py b/src/mergen_mission/test/test_kesif2027_arayuz.py
+new file mode 100644
+index 0000000..4e5417b
+--- /dev/null
++++ b/src/mergen_mission/test/test_kesif2027_arayuz.py
+@@ -0,0 +1,68 @@
++import json
++import unittest
++
++from mergen_mission.kesif2027_arayuz import durum_sozlugu, en_iyi_tespit, iz_ekle, plani_coz
++from mergen_mission.kesif2027_fsm import Kesif2027MissionFSM, TespitGirdisi, K27State
++
++
++def _plan(sira=("Kare 1", "Kare 2")):
++    k = {"Kare 1": (40.72010, 29.82007), "Kare 2": (40.72007, 29.81995)}
++    return {
++        "rota": [{"ad": a, "lat": str(k[a][0]), "lon": str(k[a][1])} for a in sira],
++        "varis": {"lat": "40.72001", "lon": "29.82001"},
++    }
++
++
++class TestKesif2027Arayuz(unittest.TestCase):
++    def test_plan_dogru_ve_sira_takimin(self):
++        kareler, varis = plani_coz(_plan(("Kare 2", "Kare 1")))
++        self.assertEqual([k[0] for k in kareler], ["Kare 2", "Kare 1"])
++        self.assertAlmostEqual(varis[0], 40.72001)
++
++    def test_plan_hatalari(self):
++        bozuk = [
++            {"rota": [], "varis": {"lat": 1, "lon": 1}},
++            {**_plan(), "varis": None},
++            {"rota": [{"ad": "Kare 1", "lat": 40.7, "lon": 29.8}, {"ad": "Kare 1", "lat": 40.7, "lon": 29.8}],
++             "varis": {"lat": 40.7, "lon": 29.8}},
++            {"rota": [{"ad": "Kare 1", "lat": "abc", "lon": 29.8}, {"ad": "Kare 2", "lat": 40.7, "lon": 29.8}],
++             "varis": {"lat": 40.7, "lon": 29.8}},
++            {"rota": [{"ad": "Kare 1", "lat": 0, "lon": 0}, {"ad": "Kare 2", "lat": 40.7, "lon": 29.8}],
++             "varis": {"lat": 40.7, "lon": 29.8}},
++        ]
++        for p in bozuk:
++            with self.assertRaises(ValueError):
++                plani_coz(p)
++
++    def test_en_iyi_tespit_ve_iz(self):
++        self.assertIsNone(en_iyi_tespit([]))
++        self.assertEqual(en_iyi_tespit([("a", 0.4, []), ("b", 0.8, []), ("c", 0.6, [])])[0], "b")
++        iz = []
++        self.assertTrue(iz_ekle(iz, (40.72, 29.82)))
++        self.assertFalse(iz_ekle(iz, (40.7200001, 29.82)))   # ~1 cm: atlanır
++        self.assertTrue(iz_ekle(iz, (40.72001, 29.82)))      # ~1.1 m: eklenir
++        self.assertFalse(iz_ekle(iz, None))
++
++    def test_durum_json_serilesir(self):
++        fsm = Kesif2027MissionFSM(40.72, 29.82)
++        kareler, varis = plani_coz(_plan())
++        fsm.load_plan(kareler, varis)
++        fsm.start()
++        fsm.step(0.1, 0.0, 0.1, [], (40.72, 29.82))
++        fsm.state = K27State.SEYIR
++        fsm.kestirici.sabitle(40.72010, 29.82007)  # Kare 1 merkezinde
++        fsm.step(0.1, 0.0, 1.8, [], None, TespitGirdisi("hedef", 0.9))
++        d = durum_sozlugu(
++            fsm, aktif=True, iz=[(40.72, 29.82)], iz_donduruldu=False, veri_kaynagi="SİMÜLASYON",
++            driver_name="fake_rov", arac={"irtifa_m": None}, gps_fix=None, tespit_goruntu="",
++            obje_karesi=None, not_metni="",
++        )
++        s = json.loads(json.dumps(d, ensure_ascii=False))
++        self.assertEqual(s["tespit"]["kare_adi"], "Kare 1")
++        self.assertEqual(len(s["hedefler"]), 3)
++        self.assertEqual(s["hedefler"][2]["tur"], "varis")
++        self.assertIn("kare_giris", [b["tur"] for b in s["bildirimler"]])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/mergen_sensors/mergen_sensors/camera_node.py b/src/mergen_sensors/mergen_sensors/camera_node.py
+index e171e89..15d0535 100644
+--- a/src/mergen_sensors/mergen_sensors/camera_node.py
++++ b/src/mergen_sensors/mergen_sensors/camera_node.py
+@@ -56,6 +56,8 @@ class CameraNode(Node):
+         self.declare_parameter("topic_prefix", "/camera")
+         self.declare_parameter("publish_raw", True)
+         self.declare_parameter("publish_compressed", True)
++        # Maç modunda False: gerçek kamera açılamazsa sentetik görüntüye DÜŞÜLMEZ (2027 şartname 7.3.2.3)
++        self.declare_parameter("allow_fake_fallback", True)
+ 
+         self._source = str(self.get_parameter("source").value)
+         self._fps = max(1.0, float(self.get_parameter("fps").value))
+@@ -67,6 +69,8 @@ class CameraNode(Node):
+         self._topic_prefix = str(self.get_parameter("topic_prefix").value).rstrip("/") or "/camera"
+         self._pub_raw_en = bool(self.get_parameter("publish_raw").value)
+         self._pub_comp_en = bool(self.get_parameter("publish_compressed").value)
++        self._allow_fake = bool(self.get_parameter("allow_fake_fallback").value)
++        self._fake_warned = False
+ 
+         self._pub_raw = self.create_publisher(Image, f"{self._topic_prefix}/image_raw", 5)
+         self._pub_comp = self.create_publisher(
+@@ -105,7 +109,7 @@ class CameraNode(Node):
+         else:
+             if not os.path.exists(src) and "://" not in src:
+                 self.get_logger().warn(
+-                    f"Video kaynağı bulunamadı ({src}); sentetik 'fake' kameraya düşülüyor."
++                    f"Video kaynağı bulunamadı ({src}); sentetik 'fake' kameraya düşülüyor (allow_fake_fallback=true ise)."
+                 )
+                 return
+             cap = cv2.VideoCapture(src)
+@@ -113,7 +117,7 @@ class CameraNode(Node):
+ 
+         if not cap.isOpened():
+             self.get_logger().warn(
+-                f"Kamera açılamadı ({src}); sentetik 'fake' kameraya düşülüyor."
++                f"Kamera açılamadı ({src}); sentetik 'fake' kameraya düşülüyor (allow_fake_fallback=true ise)."
+             )
+             return
+         self._cap = cap
+@@ -144,6 +148,14 @@ class CameraNode(Node):
+             if frame is None:
+                 return
+         else:
++            if not self._allow_fake:
++                if not self._fake_warned:
++                    self._fake_warned = True
++                    self.get_logger().error(
++                        f"Gerçek kamera yok ({self._source}) ve allow_fake_fallback=false: "
++                        "sentetik görüntü YAYINLANMAYACAK."
++                    )
++                return
+             frame = _make_fake_pool_frame(self._width, self._height, self._tick)
+ 
+         stamp = self.get_clock().now().to_msg()
+diff --git a/src/mergen_sensors/mergen_sensors/ping360_node.py b/src/mergen_sensors/mergen_sensors/ping360_node.py
+index dd05568..ab4fef6 100644
+--- a/src/mergen_sensors/mergen_sensors/ping360_node.py
++++ b/src/mergen_sensors/mergen_sensors/ping360_node.py
+@@ -41,6 +41,8 @@ class Ping360Node(Node):
+         self.declare_parameter("intensity_threshold", 120)
+         self.declare_parameter("scan_hz", 2.0)
+         self.declare_parameter("frame_id", "ping360_link")
++        # Maç modunda False: gerçek sonar açılamazsa sahte hedef ÜRETİLMEZ (2027 şartname 7.3.2.3)
++        self.declare_parameter("allow_fake_fallback", True)
+         self.declare_parameter("buoys_xy_flat", [0.0, 12.0, 6.0, 20.0, 12.0, 20.0, 6.0, 26.0, 12.0, 26.0, 9.0, 23.0])
+ 
+         self._conn = str(self.get_parameter("connection").value)
+@@ -49,9 +51,13 @@ class Ping360Node(Node):
+         self._width_deg = float(self.get_parameter("sector_width_deg").value)
+         self._threshold = int(self.get_parameter("intensity_threshold").value)
+         self._frame_id = str(self.get_parameter("frame_id").value)
++        self._allow_fake = bool(self.get_parameter("allow_fake_fallback").value)
++        if self._conn == "fake" and not self._allow_fake:
++            self.get_logger().error("connection=fake ama allow_fake_fallback=false: sonar kapalı.")
++            self._conn = "kapali"
+ 
+         self._sonar = None
+-        if self._conn != "fake":
++        if self._conn not in ("fake", "kapali"):
+             self._init_hardware()
+ 
+         # Simülasyon şamandıraları (launch dosyasından özelleştirilebilir)
+@@ -78,7 +84,7 @@ class Ping360Node(Node):
+             from brping import Ping360
+         except ImportError:
+             self.get_logger().warn("brping kurulu değil; fake sonar moduna düşülüyor.")
+-            self._conn = "fake"
++            self._conn = "fake" if self._allow_fake else "kapali"
+             return
+ 
+         p = Ping360()
+@@ -95,7 +101,7 @@ class Ping360Node(Node):
+ 
+         if not p.initialize():
+             self.get_logger().error("Ping360 başlatılamadı; fake moda düşülüyor.")
+-            self._conn = "fake"
++            self._conn = "fake" if self._allow_fake else "kapali"
+             return
+ 
+         sonar_ayarla(p, self._range_m)
+@@ -126,6 +132,8 @@ class Ping360Node(Node):
+         )
+ 
+     def _on_timer(self) -> None:
++        if self._sonar is None and self._conn != "fake":
++            return  # Gerçek sonar yok ve sahteye izin yok: hiçbir şey yayınlama
+         targets = self._scan_targets()
+         stamp = self.get_clock().now().to_msg()
+ 
